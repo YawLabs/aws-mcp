@@ -1046,7 +1046,9 @@ export function readFetchEnvFacts(
   // or unset the same request went direct and returned 200). The flag can also
   // be a plain node argument (`"args": ["--use-env-proxy", "dist/index.js"]` in
   // an MCP config), which lands in execArgv, not NODE_OPTIONS. oam honours the
-  // variable with no opt-in at all (verified on 0.16.2, same dead proxy).
+  // variable with no opt-in at all (verified on 0.16.2, same dead proxy; again
+  // on oam 0.22.0 beside node 26.13.1, which still went direct without the
+  // opt-in and failed through the dead proxy with NODE_USE_ENV_PROXY=1).
   //
   // An EMPTY value is unset: `HTTPS_PROXY=` is the usual way to switch a proxy
   // off, and with `??` it both counted as a configured proxy and shadowed a real

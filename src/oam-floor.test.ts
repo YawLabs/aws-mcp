@@ -19,7 +19,7 @@ after(() => {
 });
 
 /** A synthetic repo carrying only the files the checker reads. */
-function fixture(files: { launcher?: string; readme?: string; launcherTest?: string }): string {
+function fixture(files: { launcher?: string; readme?: string; launcherTest?: string; script?: string }): string {
   const root = mkdtempSync(join(tmpdir(), "aws-mcp-floor-"));
   dirs.push(root);
   mkdirSync(join(root, "bin"), { recursive: true });
@@ -30,6 +30,10 @@ function fixture(files: { launcher?: string; readme?: string; launcherTest?: str
     join(root, "src", "launcher.test.ts"),
     files.launcherTest ?? "    assert.deepEqual(floor, [0, 16, 3]);\n",
   );
+  if (files.script !== undefined) {
+    mkdirSync(join(root, "src", "tools"), { recursive: true });
+    writeFileSync(join(root, "src", "tools", "script.ts"), files.script);
+  }
   return root;
 }
 
@@ -149,6 +153,19 @@ describe("check-oam-floor catches drift", () => {
     assert.equal(runChecker(current).code, 0);
   });
 
+  it("holds the aws_script sandbox note in src/tools/script.ts to the floor", () => {
+    // The file the header names: its note sat at 0.18.0 for three floors while
+    // the scan left it out. It is scanned now, so a bump that skips it fails.
+    const stale = fixture({ script: " * context. Measured, not assumed, and re-measured against oam 0.15.2: still\n" });
+    const r = runChecker(stale);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /src\/tools\/script\.ts:1 +says 0\.15\.2/);
+    const current = fixture({
+      script: " * context. Measured, not assumed, and re-measured against oam 0.16.3: still\n",
+    });
+    assert.equal(runChecker(current).code, 0);
+  });
+
   it("fails loudly when OAM_MIN cannot be found at all", () => {
     const root = fixture({ launcher: "// somebody renamed the constant\n" });
     const r = runChecker(root);
@@ -175,7 +192,7 @@ describe("check-compliance grades the oam the launcher would choose", () => {
         chooseLegOam: Choose;
       }
     ).chooseLegOam;
-  const floor = [0, 21, 1];
+  const floor = [0, 22, 0];
   // POSIX-shaped paths, joined with the host's separator, so the case runs the
   // same on every platform: only `exists` and `probe` decide what is "there".
   const home = join(tmpdir(), "home");
@@ -193,24 +210,24 @@ describe("check-compliance grades the oam the launcher would choose", () => {
 
   it("finds an oam that is installed but not on PATH", async () => {
     const choose = await load();
-    assert.equal(choose(world({ [installed]: [0, 21, 1] }))?.path, installed);
+    assert.equal(choose(world({ [installed]: [0, 22, 0] }))?.path, installed);
   });
 
   it("treats a below-floor oam as no oam (a skip), not as one to grade", async () => {
     const choose = await load();
-    assert.equal(choose(world({ [onPath]: [0, 21, 0] })), null);
+    assert.equal(choose(world({ [onPath]: [0, 21, 2] })), null);
   });
 
   it("takes the newest usable oam across locations, and a usable OAM_BIN as given", async () => {
     const choose = await load();
-    const both = world({ [installed]: [0, 21, 1], [onPath]: [0, 22, 0] });
-    assert.deepEqual(choose(both), { path: onPath, version: [0, 22, 0] });
+    const both = world({ [installed]: [0, 22, 0], [onPath]: [0, 23, 0] });
+    assert.deepEqual(choose(both), { path: onPath, version: [0, 23, 0] });
     const pinned = join(tmpdir(), "pinned", "oam");
     const withBin = {
       ...both,
       env: { ...env, OAM_BIN: pinned },
       exists: (p: string) => p === pinned || both.exists(p),
-      probe: (p: string) => (p === pinned ? [0, 21, 1] : both.probe(p)),
+      probe: (p: string) => (p === pinned ? [0, 22, 0] : both.probe(p)),
     };
     assert.equal(choose(withBin)?.path, pinned, "a usable OAM_BIN wins even over a newer discovered oam");
   });

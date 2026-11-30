@@ -49,12 +49,12 @@ const FETCH_TIMEOUT_MS = 10_000;
 /**
  * Files that quote the floor, with the line-level rules applied below.
  *
- * src/tools/script.ts -- the file the header names -- belongs here too, and is
- * left out only until its own "re-measured against oam" note (still 0.18.0 on
- * 2026-11-22) is brought up to the floor; adding it first would fail every
- * `npm test`.
+ * src/tools/script.ts -- the file the header names -- carries the aws_script
+ * sandbox's "re-measured against oam" note, which REMEASURED holds to the floor.
+ * It joined the scan at the 0.22.0 bump, once that note (left at 0.18.0 for
+ * three floors) was re-measured and brought up to it.
  */
-const SCANNED = ["bin/aws-mcp.mjs", "README.md", "src/launcher.test.ts"];
+const SCANNED = ["bin/aws-mcp.mjs", "README.md", "src/launcher.test.ts", "src/tools/script.ts"];
 
 /**
  * A line is making a claim ABOUT the floor when it carries one of these. Chosen

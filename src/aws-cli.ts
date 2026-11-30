@@ -962,9 +962,10 @@ export function runAwsCall(opts: AwsCallOptions): Promise<AwsCallResult> {
         });
         return;
       }
-      // No PATH hint here: ENOENT never reaches this catch. Measured on node
-      // 22 and oam 0.21.1 (win32/arm64): a spawn of a missing absolute path
-      // emits ENOENT on 'error', and the async handler below owns that hint.
+      // No PATH hint here: ENOENT never reaches this catch. Measured on node 22
+      // and 26 and on oam 0.21.1 and 0.22.0 (win32/arm64): a spawn of a missing
+      // absolute path emits ENOENT on 'error', and the async handler below owns
+      // that hint.
       resolve({
         ok: false,
         kind: "spawn_failure",

@@ -14,8 +14,9 @@ bin/*
 build-tmp/
 dist-release/
 
-# Older oam releases were documented as writing a bytecode cache here; 0.21.1
-# keeps its caches under ~/.oam instead (measured 2026-11-22). Kept as cheap insurance.
+# Older oam releases were documented as writing a bytecode cache here; 0.22.0
+# keeps its caches in its own cache dir (OAM_CACHE_DIR; %LOCALAPPDATA%\oam on Windows,
+# ~/.cache/oam elsewhere), never the working directory (measured 2026-11-29). Kept as cheap insurance.
 oam/
 
 # npm auth token -- never commit (a project-local .npmrc can be
