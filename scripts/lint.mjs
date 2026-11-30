@@ -16,10 +16,14 @@
  *   2.5.4    exit 139 / STATUS_ACCESS_VIOLATION 0xC0000005 on CHECK-shaped
  *            runs, and the same through the `.bin/biome` shim and `biome.cmd`
  *            from PowerShell. It answers `--version` with exit 0, so "the
- *            binary starts" is not evidence that `check` will survive. This is
- *            the version THIS repo installs, so the x64 route below is what
- *            keeps the gate working here at all.
+ *            binary starts" is not evidence that `check` will survive. It was
+ *            the version this repo installed then, so the x64 route below is
+ *            what kept the gate working here at all.
  *   2.5.13   runs correctly
+ *   2.6.9    runs correctly (measured 2026-11-29 with AWS_MCP_BIOME_NATIVE=1:
+ *            the full lint, exit 0). It is the version this repo installs
+ *            now; the x64 route below still runs it, because that route is
+ *            unconditional on win32-arm64 (see preferEmulatedX64)
  *
  * So this is neither a permanent arm64 defect nor a fault in npm's run-script
  * wrapper: it is a per-version packaging bug in the arm64 executable. An

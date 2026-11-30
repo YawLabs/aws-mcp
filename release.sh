@@ -206,7 +206,7 @@ npm_version_live() {
 # reproducible by invoking that binary directly with no npm in the picture.
 #
 # But it is PER-VERSION and CHECK-shaped, not a standing arm64 defect: 2.5.4 --
-# the version this repo installs -- exits 139 / 0xC0000005 on a check run while
+# the version this repo installed then -- exits 139 / 0xC0000005 on a check run while
 # answering `--version` with exit 0, whereas 2.4.16 and 2.5.13 run correctly on
 # the same host (measured 2026-09-11). So "the binary starts" is never evidence
 # the gate works, and a future bump may need no emulation at all.
