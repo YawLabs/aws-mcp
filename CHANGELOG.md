@@ -11,6 +11,8 @@ major-version bump. From 1.0 onward the public tool shapes (see the README
 
 ## [Unreleased]
 
+## [2.7.5] — 2026-11-29
+
 ### Changed
 - **The oam floor moves from 0.21.1 to 0.22.0, so the `aws-mcp` launcher no longer runs the server on oam 0.21.x.** 0.22.0 is verified on the installed aarch64-pc-windows-msvc binary (its sha256 matches the v0.22.0 RELEASE-MANIFEST, which verifies against the vendored `oam-release-k1` key) through the launcher with `OAM_BIN` pointing at it and `AWS_MCP_RUNTIME=oam`, and again hosted as `oam run bin/aws-mcp.mjs`: a full MCP handshake listing all 30 tools, `aws_list_profiles` served, and the documented `aws_script` sandbox divergence re-measured on it (`eval('1+1')` returns 2 and `Function('return 7')()` returns 7 under oam; `Function('return this')()` yields a global with no `process` and no `require`; both raise the code-generation error under Node 26.13.1). Also re-measured on 0.22.0: `oam run dist/index.js` and `oam check` write nothing into the working directory, a spawn of a missing absolute path reports ENOENT on `'error'`, and oam's fetch still honours `HTTPS_PROXY` with no opt-in. The README now names oam's real cache location (`OAM_CACHE_DIR`, `%LOCALAPPDATA%\oam` on Windows) instead of `~/.oam`.
 - `scripts/check-oam-floor.mjs` now also scans `src/tools/script.ts`, whose "re-measured against oam" sandbox note (left at 0.18.0) is brought up to the floor. The vendored oam trust root (`scripts/oam-release-keys/`) is re-copied byte-identical from oam v0.22.0; only comments changed, the keys and ranges did not.
@@ -1245,7 +1247,8 @@ changes vs 0.9.10; the 1.0 designation is the contract, not a rewrite.
   `aws_call`, `aws_session_set`, `aws_session_get`. SSO device-code flow
   via `aws sso login --no-browser`.
 
-[Unreleased]: https://github.com/YawLabs/aws-mcp/compare/v2.7.4...HEAD
+[Unreleased]: https://github.com/YawLabs/aws-mcp/compare/v2.7.5...HEAD
+[2.7.5]: https://github.com/YawLabs/aws-mcp/compare/v2.7.4...v2.7.5
 [2.7.4]: https://github.com/YawLabs/aws-mcp/compare/v2.7.3...v2.7.4
 [2.7.3]: https://github.com/YawLabs/aws-mcp/compare/v2.7.2...v2.7.3
 [2.7.2]: https://github.com/YawLabs/aws-mcp/compare/v2.7.1...v2.7.2
