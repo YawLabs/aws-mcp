@@ -147,15 +147,45 @@ export function parseAwsConfig(text: string): AwsProfile[] {
 }
 
 /**
- * Look up a profile's resolved SSO start URL from `~/.aws/config` text.
- * Returns null if the profile isn't SSO, isn't present, or the config file
- * can't be parsed. Used to filter the shared SSO token cache by the startUrl
- * belonging to the profile the caller asked about.
+ * Look up the SSO start URL a profile's credentials actually come from, from
+ * `~/.aws/config` text. Used to filter the shared SSO token cache by the start
+ * URL belonging to the profile the caller asked about.
+ *
+ * Follows `source_profile` the way botocore's AssumeRole provider does: a
+ * profile with `role_arn` + `source_profile = sso-base` gets its credentials by
+ * assuming the role with sso-base's credentials, so the SSO token that matters
+ * is sso-base's. A profile's own start URL wins over its source_profile. The
+ * walk stops (null) at a cycle, at a profile that is missing, and at the end of
+ * a chain that never reaches an SSO profile.
+ *
+ * Returns null when the chain is not SSO-backed. Callers must treat null as
+ * "no SSO token applies to this profile" -- NOT as "any cached token will do",
+ * which on a machine logged in to two Identity Center instances would report
+ * the other org's token.
  */
 export function resolveProfileStartUrl(configText: string, profileName: string): string | null {
-  const profiles = parseAwsConfig(configText);
-  const match = profiles.find((p) => p.name === profileName);
-  return match?.ssoStartUrl ?? null;
+  // First section wins for a duplicated name, matching the lookup this
+  // replaced (profiles.find).
+  const byName = new Map<string, AwsProfile>();
+  for (const p of parseAwsConfig(configText)) if (!byName.has(p.name)) byName.set(p.name, p);
+  const sources = new Map<string, string>();
+  for (const section of readSections(configText)) {
+    const header = section.name;
+    if (header !== "default" && !/^profile\s+/.test(header)) continue;
+    const name = header === "default" ? "default" : header.replace(/^profile\s+/, "");
+    const src = section.values.get("source_profile");
+    if (src && !sources.has(name)) sources.set(name, src);
+  }
+  const seen = new Set<string>();
+  let current: string | undefined = profileName;
+  while (current !== undefined && !seen.has(current)) {
+    seen.add(current);
+    const p = byName.get(current);
+    if (!p) return null;
+    if (p.ssoStartUrl) return p.ssoStartUrl;
+    current = sources.get(current);
+  }
+  return null;
 }
 
 export const profilesTools: readonly Tool[] = [

@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, afterEach, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { _resetSession, setProfile } from "../session.js";
+import { _resetSession, invalidProfileMessage, setProfile } from "../session.js";
 import { multiAccountTools, partitionForRegion } from "./multi-account.js";
 import type { ToolContext } from "./tool.js";
 
@@ -443,7 +443,7 @@ describe("aws_multi_account -- per-account child environment", () => {
 
 describe("aws_multi_account -- assuming identity resolution", () => {
   // Every other test in this file hardcodes profile:'default' via BASE, so the
-  // fallback chain at `i.profile || getProfile()` is never taken. An operator
+  // fallback chain at `i.profile ?? getProfile()` is never taken. An operator
   // who set the profile with aws_session and omitted the argument is the normal
   // path; a regression to a literal 'default' assumes as the wrong identity for
   // the whole batch -- loud when 'default' is unprivileged, silently wrong when
@@ -758,10 +758,68 @@ describe("aws_multi_account -- handler-level input guards", () => {
     assert.match(res.error ?? "", /Invalid sessionName/);
   });
 
-  it("rejects an argv-unsafe source profile, naming the argument", async () => {
+  it("rejects an argv-unsafe source profile with the shared invalid-profile message", async () => {
     const res = await tool.handler({ ...BASE, profile: "--query=evil", accounts: ["111111111111"] } as never);
     assert.equal(res.ok, false);
-    assert.match(res.error ?? "", /Invalid profile name/);
+    assert.equal(res.error, invalidProfileMessage("--query=evil", "Check the 'profile' arg or AWS_PROFILE env var."));
+  });
+
+  it("treats an empty-string profile as given (`??`, like runAwsCall), not as a fall-through to the session", async () => {
+    setProfile("ops-sso");
+    const res = await tool.handler({ ...BASE, profile: "", accounts: ["111111111111"] } as never);
+    assert.equal(res.ok, false);
+    assert.match(res.error ?? "", /Invalid profile name ''/);
+  });
+
+  it("rejects a malformed service or operation ONCE, before any sts:AssumeRole runs", async () => {
+    // Point the CLI at a binary that cannot run: if the check were left to the
+    // per-account runAwsCall, the assume would spawn first and fail with a
+    // spawn error per account instead of the batch-level bad_input below.
+    const prev = process.env.AWS_MCP_TEST_AWS_COMMAND;
+    process.env.AWS_MCP_TEST_AWS_COMMAND = join(tmpdir(), `no-such-aws-${randomUUID()}`);
+    try {
+      for (const bad of [
+        { service: "S3 API", operation: "list-buckets" },
+        { service: "s3api", operation: "list-buckets; rm" },
+        { service: "s3api", operation: "   " },
+      ]) {
+        const res = await tool.handler({
+          ...BASE,
+          ...bad,
+          accounts: ["111111111111", "222222222222"],
+        } as never);
+        assert.equal(res.ok, false, `${JSON.stringify(bad)} must fail the whole batch`);
+        assert.equal(res.errorKind, "bad_input");
+        assert.match(res.error ?? "", /Invalid service|Invalid operation token|Operation is empty/);
+      }
+    } finally {
+      if (prev === undefined) delete process.env.AWS_MCP_TEST_AWS_COMMAND;
+      else process.env.AWS_MCP_TEST_AWS_COMMAND = prev;
+    }
+  });
+
+  it("refuses a local credential-disclosure command before any assume", async () => {
+    const res = await tool.handler({
+      ...BASE,
+      service: "configure",
+      operation: "export-credentials",
+      accounts: ["111111111111"],
+    } as never);
+    assert.equal(res.ok, false);
+    assert.equal(res.errorKind, "bad_input");
+    assert.match(res.error ?? "", /Refusing to run 'configure export-credentials'/);
+  });
+
+  it("caps the final role-name segment at IAM's 64 chars, path or not", async () => {
+    for (const roleName of ["a".repeat(65), `engineering/${"a".repeat(65)}`]) {
+      const res = await tool.handler({ ...BASE, roleName, accounts: ["111111111111"] } as never);
+      assert.equal(res.ok, false, `${roleName.length}-char roleName must be rejected`);
+      assert.match(res.error ?? "", /Invalid roleName/);
+    }
+    for (const roleName of ["a".repeat(64), `engineering/team/${"a".repeat(64)}`]) {
+      const r = tool.inputSchema.safeParse({ ...BASE, roleName, accounts: ["111111111111"] });
+      assert.equal(r.success, true);
+    }
   });
 
   it("rejects a bad region ONCE for the batch rather than N times", async () => {
@@ -772,6 +830,63 @@ describe("aws_multi_account -- handler-level input guards", () => {
     } as never);
     assert.equal(res.ok, false, "a batch-wide input error is a batch-level failure, not N per-account ones");
     assert.match(res.error ?? "", /Invalid region/);
+  });
+});
+
+describe("aws_multi_account -- source-profile cache warm-up", () => {
+  it("runs the FIRST assume alone, then fans the rest out in parallel", async () => {
+    // A self-contained shim rather than a fake-aws scenario: it only needs to
+    // log when each assume starts and ends, hold it open long enough for an
+    // overlap to show, and mint something assumeRoleCredentials accepts.
+    const dir = mkdtempSync(join(tmpdir(), "aws-mcp-warmup-"));
+    const log = join(dir, "assumes.log");
+    const shim = join(dir, "shim.mjs");
+    writeFileSync(
+      shim,
+      String.raw`import { appendFileSync } from "node:fs";
+const argv = process.argv.slice(2);
+if (argv[0] === "--version") { process.stdout.write("aws-cli/2.0.0\n"); process.exit(0); }
+if (argv[0] === "sts" && argv[1] === "assume-role") {
+  const log = process.env.WARMUP_LOG;
+  appendFileSync(log, "start\n");
+  await new Promise((r) => setTimeout(r, 300));
+  appendFileSync(log, "end\n");
+  const Credentials = { AccessKeyId: "ASIAWARM", SecretAccessKey: "s", SessionToken: "t", Expiration: "2099-12-31T23:59:59+00:00" };
+  process.stdout.write(JSON.stringify({ Credentials }));
+  process.exit(0);
+}
+process.stdout.write("{}");
+`,
+    );
+    const prevPrefix = process.env.AWS_MCP_TEST_AWS_PREFIX_ARGS;
+    process.env.AWS_MCP_TEST_AWS_PREFIX_ARGS = JSON.stringify([shim]);
+    process.env.WARMUP_LOG = log;
+    try {
+      const res = await tool.handler({
+        ...BASE,
+        accounts: ["111111111111", "222222222222", "333333333333", "444444444444"],
+        concurrency: 4,
+      } as never);
+      assert.equal(res.ok, true, res.error);
+      const env = res.data as Envelope;
+      assert.equal(env.okCount, 4, JSON.stringify(env.results));
+      const events = readFileSync(log, "utf8").split(/\r?\n/).filter(Boolean);
+      assert.equal(events.length, 8, events.join(" | "));
+      // In log order: the first start is followed by its own end before any
+      // other assume starts; after that the rest overlap (two starts in a row
+      // is enough to show the batch was not serialized past the warm-up).
+      assert.deepEqual(
+        events.slice(0, 2),
+        ["start", "end"],
+        `the warm-up assume must finish first: ${events.join(" | ")}`,
+      );
+      assert.deepEqual(events.slice(2, 4), ["start", "start"], `the rest must fan out after it: ${events.join(" | ")}`);
+    } finally {
+      delete process.env.WARMUP_LOG;
+      if (prevPrefix === undefined) delete process.env.AWS_MCP_TEST_AWS_PREFIX_ARGS;
+      else process.env.AWS_MCP_TEST_AWS_PREFIX_ARGS = prevPrefix;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

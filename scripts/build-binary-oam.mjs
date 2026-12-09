@@ -146,6 +146,8 @@ const OAM_ASSETS = {
   "darwin-arm64": "oam-aarch64-apple-darwin",
   "darwin-x64": "oam-x86_64-apple-darwin",
   "linux-x64": "oam-x86_64-unknown-linux-gnu",
+  // No linux-arm64: oam publishes no aarch64-unknown-linux-gnu asset (checked
+  // against the v0.22.0 and v0.23.1 release asset lists, 2026-12-08).
 };
 
 /** The launcher's floor, `const OAM_MIN = [x, y, z]` in the bin, as a tag. */
@@ -187,8 +189,7 @@ async function fetchOamCarrier(target) {
   // (OAM_MIN), the one oam release this server is verified on -- never
   // 'latest', which would let a rebuild silently acquire a newer runtime and
   // has no fixed tag for the manifest to be checked against.
-  const rawTag = process.env.OAM_VERSION ?? launcherFloorTag();
-  const tag = rawTag.startsWith("v") ? rawTag : `v${rawTag}`;
+  const tag = pinnedOamTag();
   let unsigned;
   try {
     unsigned = predatesSigning(tag);
@@ -247,32 +248,65 @@ async function fetchOamCarrier(target) {
   return dest;
 }
 
+/** The oam release a build embeds: OAM_VERSION when set, else the launcher's floor. */
+function pinnedOamTag() {
+  const raw = process.env.OAM_VERSION ?? launcherFloorTag();
+  return raw.startsWith("v") ? raw : `v${raw}`;
+}
+
 /**
- * A host build embeds whatever `oam` is on PATH as the carrier, so hold it to
- * the same floor the cross path pins (OAM_MIN): below it, the binary would ship
- * a runtime this server is not verified on.
+ * The `oam` on PATH, its version, and whether it is exactly pinnedOamTag(). It is always
+ * the COMPILER, and must support `--carrier` (0.8.3+), so it is held to the
+ * floor at least.
  */
-function assertHostOamAtFloor() {
-  const floor = launcherFloorTag();
+function readPathOam() {
   let out = "";
   try {
     out = execFileSync("oam", ["--version"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
   } catch (err) {
-    console.error(`build-binary-oam: could not run \`oam --version\` (${err.message}); install oam ${floor} or newer`);
+    console.error(`build-binary-oam: could not run \`oam --version\` (${err.message}); install oam ${pinnedOamTag()}`);
     process.exit(1);
   }
   const have = /(\d+)\.(\d+)\.(\d+)/.exec(out)?.slice(1).map(Number);
+  const floor = launcherFloorTag();
   const want = floor.slice(1).split(".").map(Number);
   const cmp = have ? (have.map((v, i) => v - want[i]).find((d) => d !== 0) ?? 0) : -1;
+  const seen = have ? have.join(".") : `unreadable (${out.trim()})`;
   if (cmp < 0) {
-    const seen = have ? have.join(".") : `unreadable (${out.trim()})`;
     console.error(`build-binary-oam: oam on PATH is ${seen}, older than the floor ${floor}; run \`oam self-update\``);
     process.exit(1);
   }
+  return { seen, exact: have ? `v${have.join(".")}` === pinnedOamTag() : false };
 }
 
-if (!isCross) assertHostOamAtFloor();
-const carrierArgs = isCross ? ["--carrier", await fetchOamCarrier(TARGET)] : [];
+/**
+ * The carrier -- the runtime that becomes the bulk of the shipped binary. A
+ * host build used to embed the PATH oam itself, checked only for being at or
+ * above the floor: an unverified, possibly newer runtime in a binary we ship.
+ * Now a host build takes the SAME signed-release path as a cross build
+ * (fetchOamCarrier, verified against the RELEASE-MANIFEST at the pinned tag)
+ * whenever oam publishes an asset for the host. Only a host for which oam
+ * publishes no asset (linux-arm64 today) falls back to the PATH oam, and then it must BE
+ * the pinned release exactly, not merely not-older.
+ */
+async function carrierArgsFor(target) {
+  const pathOam = readPathOam();
+  // A cross target with no asset still goes to fetchOamCarrier, which refuses it.
+  if (OAM_ASSETS[target] || isCross) return ["--carrier", await fetchOamCarrier(target)];
+  if (!pathOam.exact) {
+    console.error(
+      `build-binary-oam: oam publishes no release asset for ${target}, so the PATH oam is the carrier -- ` +
+        `and it is ${pathOam.seen}, not the pinned ${pinnedOamTag()}. Install exactly that release, or set OAM_VERSION.`,
+    );
+    process.exit(1);
+  }
+  console.warn(
+    `WARNING: no signed oam release asset for ${target}; embedding the PATH oam ${pathOam.seen} (matches the pin, signature NOT verified).`,
+  );
+  return [];
+}
+
+const carrierArgs = await carrierArgsFor(TARGET);
 run("oam", ["compile", bundlePath, "-o", outExe, ...carrierArgs]);
 if (isCross) {
   // Building it is proven for every target; RUNNING it is only proven where we

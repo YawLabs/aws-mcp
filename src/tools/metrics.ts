@@ -3,7 +3,7 @@ import { runAwsCall } from "../aws-cli.js";
 import { getProfile, getRegion } from "../session.js";
 import { resolveTime } from "./logs.js";
 import { extractNextToken } from "./paginate.js";
-import type { Tool, ToolResult } from "./tool.js";
+import type { Tool, ToolContext, ToolResult } from "./tool.js";
 
 /**
  * aws_metrics_query wraps `cloudwatch get-metric-data`, the multi-metric /
@@ -67,9 +67,22 @@ function isValidStatistic(s: string): boolean {
   const range = s.match(RANGE_STAT_RE);
   if (range) {
     if (range[2] === undefined && range[3] === undefined) return false;
-    return isPercentBound(range[2]) && isPercentBound(range[3]);
+    if (!isPercentBound(range[2]) || !isPercentBound(range[3])) return false;
+    return rangeBoundsOrdered(range[2], range[3]);
   }
   return false;
+}
+
+/**
+ * Both bounds present and of the same kind (both percentages or both absolute
+ * values) must satisfy lower < upper: 'TM(90%:10%)' or 'TM(50%:50%)' names an
+ * empty or inverted slice, a typo better caught here with a pointed message
+ * than sent to CloudWatch. Mixed kinds cannot be compared locally, so they pass.
+ */
+function rangeBoundsOrdered(lower: string | undefined, upper: string | undefined): boolean {
+  if (lower === undefined || upper === undefined) return true;
+  if (lower.endsWith("%") !== upper.endsWith("%")) return true;
+  return Number.parseFloat(lower) < Number.parseFloat(upper);
 }
 
 /**
@@ -112,28 +125,21 @@ const QUERY_ID_RE = /^[a-z][A-Za-z0-9_]*$/;
 // before the API would reject it; 100 covers every realistic agent case.
 const MAX_QUERIES = 100;
 
-// CloudWatch caps a single GetMetricData response at ~100,800 datapoints PER
-// REQUEST (1,440 points/day over 70 days) -- not per query. We validate the
-// datapoint count upfront so an over-the-cap request bounces with an actionable
-// message instead of CloudWatch's less-specific downstream ValidationError, and
-// the check has to mirror the cap's shape: each query on its own AND the sum
-// across the batch, since 100 queries of 100,000 points each pass individually
-// and blow the request cap together. Both the explicit-period and the
-// auto-picked-period paths are checked (see pickAutoPeriodSeconds below for why
-// the auto-pick is not safe by construction). `period` itself must be 1, 5, 10,
-// 20 or 30 (high-resolution metrics only) or a positive multiple of 60 -- the
-// rule in the CLI model's MetricStat.Period documentation (isValidPeriod).
+// CloudWatch's GetMetricData page ceiling: ~100,800 datapoints PER REQUEST
+// (1,440 points/day over 70 days) -- not per query. `period` itself must be 1,
+// 5, 10, 20 or 30 (high-resolution metrics only) or a positive multiple of 60 --
+// the rule in the CLI model's MetricStat.Period documentation (isValidPeriod).
 //
-// The estimate is derived from the REQUESTED period, which is how many points
-// one response carries when the caller has NOT bounded it. `MaxDatapoints`
-// (this tool's `maxDataPoints`) is exactly such a bound: it is the PAGE SIZE --
-// "the maximum number of data points the request should return before
-// paginating" (CLI model, cloudwatch 2010-08-01) -- so CloudWatch returns at
-// most that many points and pages the remainder behind NextToken, which this
-// tool surfaces as nextToken / hasMore. It does NOT coarsen the period. So the
-// estimate is clamped to the caller's bound before it is compared -- otherwise a
-// batch the caller has ALREADY bounded, and that CloudWatch would serve page by
-// page, gets rejected here on a count that never arrives in one response.
+// The number is a PAGE size, not a reject threshold. `MaxDatapoints` (this
+// tool's `maxDataPoints`) is "the maximum number of data points the request
+// should return before paginating" (CLI model, cloudwatch 2010-08-01), and its
+// default and ceiling are this same 100,800. So a request whose estimated
+// datapoints exceed it -- per query, or summed across the batch -- is served
+// page by page behind NextToken (this tool's nextToken / hasMore) whether or not
+// the caller set maxDataPoints. It does NOT coarsen the period. Omitting
+// maxDataPoints therefore behaves exactly like maxDataPoints: 100800; the one
+// request still rejected locally is a maxDataPoints ABOVE the ceiling with an
+// estimate above it too, since that value bounds nothing CloudWatch honours.
 const CLOUDWATCH_MAX_DATAPOINTS = 100_800;
 
 // High-resolution (StorageResolution=1) metrics also accept these sub-minute
@@ -271,7 +277,7 @@ export const metricsTools: readonly Tool[] = [
   {
     name: "aws_metrics_query",
     description:
-      "Query CloudWatch metrics via GetMetricData (the modern multi-metric / expression-capable API, not the legacy get-metric-statistics). Pass `queries` as a flat array of {id, namespace, metricName, dimensions?, statistic?, period?, expression?, label?}; the tool shapes them into MetricDataQueries for you. `startTime`/`endTime` accept relative shorthand ('15m', '1h', '1d', '1w'), 'now', or ISO 8601 WITH an explicit offset ('2026-05-16T10:00:00Z' / '...-04:00' -- an offset-less date-time is rejected rather than silently read in the host's local zone; a date-only '2026-05-16' is read as UTC midnight); endTime defaults to 'now'. Period is auto-picked from the time range when omitted (60s for <=3h, 300s for <=24h, 900s for <=15d, 3600s otherwise) to give a wide window a coarser default resolution; a request estimated above CloudWatch's ~100,800-datapoint response cap is rejected unless maxDataPoints is set. Returns {series: [{id, label?, timestamps, values, period?, statusCode?}], messages?, periodSeconds, profile, region, nextToken, hasMore}. Each series' `period` is the effective granularity for that query (its explicit period, or the auto-pick it inherited); it is omitted for an expression query that didn't set one. The top-level `periodSeconds` is always the auto-pick. Each call fetches ONE page: when CloudWatch has more (past maxDataPoints, or a large SEARCH expression), `hasMore` is true and `nextToken` carries the resume cursor -- call again with the same queries and `nextToken` set to fetch the next page. Use for 'show me the CPU on this instance for the last hour', 'sum lambda invocations across these 3 functions', or expression-based 'p99 latency divided by average latency' lookups.",
+      "Query CloudWatch metrics via GetMetricData (the modern multi-metric / expression-capable API, not the legacy get-metric-statistics). Pass `queries` as a flat array of {id, namespace, metricName, dimensions?, statistic?, period?, expression?, label?}; the tool shapes them into MetricDataQueries for you. `startTime`/`endTime` accept relative shorthand ('15m', '1h', '1d', '1w'), 'now', or ISO 8601 WITH an explicit offset ('2026-05-16T10:00:00Z' / '...-04:00' -- an offset-less date-time is rejected rather than silently read in the host's local zone; a date-only '2026-05-16' is read as UTC midnight); endTime defaults to 'now'. Period is auto-picked from the time range when omitted (60s for <=3h, 300s for <=24h, 900s for <=15d, 3600s otherwise) to give a wide window a coarser default resolution; a request with more datapoints than one response holds (CloudWatch's ~100,800 page ceiling, the default for maxDataPoints) is paged, not rejected. Returns {series: [{id, label?, timestamps, values, period?, statusCode?}], messages?, periodSeconds, startTime, endTime, profile, region, nextToken, hasMore, command, commandArgv}; startTime/endTime are the RESOLVED absolute ISO 8601 window. Each series' `period` is the effective granularity for that query (its explicit period, or the auto-pick it inherited); it is omitted for an expression query that didn't set one. The top-level `periodSeconds` is always the auto-pick. Each call fetches ONE page: when CloudWatch has more (past maxDataPoints, or a large SEARCH expression), `hasMore` is true and `nextToken` carries the resume cursor -- call again with the same queries, `nextToken`, AND the echoed absolute `startTime`/`endTime` to fetch the next page. Resent relative times ('1h', 'now') re-resolve against the clock and shift the window. Use for 'show me the CPU on this instance for the last hour', 'sum lambda invocations across these 3 functions', or expression-based 'p99 latency divided by average latency' lookups.",
     annotations: {
       title: "Query CloudWatch metrics (GetMetricData)",
       readOnlyHint: true,
@@ -361,7 +367,7 @@ export const metricsTools: readonly Tool[] = [
         .positive()
         .optional()
         .describe(
-          "Page size: the most datapoints one response returns before CloudWatch paginates (default and ceiling ~100,800). It does NOT coarsen the period -- the remainder comes back behind `nextToken` / `hasMore: true`; widen `period` for a coarser series. Setting it also tells this tool the response is bounded, so a wide range or large batch that would otherwise be rejected locally against that ceiling is passed through and paged (a value ABOVE the ceiling bounds nothing and is still rejected). Forwarded as CloudWatch's MaxDatapoints (single 'p') field; the camelCase schema name follows this server's convention.",
+          "Page size: the most datapoints one response returns before CloudWatch paginates (default and ceiling ~100,800). It does NOT coarsen the period -- the remainder comes back behind `nextToken` / `hasMore: true`; widen `period` for a coarser series. Omitting it is the same as setting the ceiling: a wide range or large batch is paged either way. A value ABOVE the ceiling bounds nothing, so a request whose estimate also exceeds the ceiling is rejected. Forwarded as CloudWatch's MaxDatapoints (single 'p') field; the camelCase schema name follows this server's convention.",
         ),
       nextToken: z
         .string()
@@ -373,7 +379,7 @@ export const metricsTools: readonly Tool[] = [
       region: z.string().optional().describe("Override session region for this call."),
       timeoutMs: z.number().int().positive().optional().describe("Timeout in milliseconds. Default 60000 (60s)."),
     }),
-    handler: async (input: unknown): Promise<ToolResult> => {
+    handler: async (input: unknown, ctx?: ToolContext): Promise<ToolResult> => {
       const i = input as {
         queries: MetricsQueryInput[];
         startTime?: string;
@@ -430,6 +436,18 @@ export const metricsTools: readonly Tool[] = [
           };
         }
         if (q.statistic !== undefined && !isValidStatistic(q.statistic)) {
+          const range = q.statistic.match(RANGE_STAT_RE);
+          if (
+            range &&
+            isPercentBound(range[2]) &&
+            isPercentBound(range[3]) &&
+            !rangeBoundsOrdered(range[2], range[3])
+          ) {
+            return {
+              ok: false,
+              error: `Query '${q.id}' has invalid statistic '${q.statistic}': the lower bound (${range[2]}) must be less than the upper bound (${range[3]}), e.g. TM(10%:90%).`,
+            };
+          }
           return {
             ok: false,
             error: `Query '${q.id}' has invalid statistic '${q.statistic}'. Use Average | Sum | Maximum | Minimum | SampleCount, an extended stat with a 0-100 percentage like p99 / p99.9 / tm95 (or iqm), or a range form like TM(10%:90%) / PR(:300).`,
@@ -461,30 +479,21 @@ export const metricsTools: readonly Tool[] = [
         };
       }
 
-      // Validate period + datapoint volume upfront so a bad request bounces
-      // with an actionable message instead of CloudWatch's less-specific
-      // downstream ValidationError. CLOUDWATCH_MAX_DATAPOINTS is a PER-REQUEST
-      // cap, so this checks each query AND the sum across the batch, and it
-      // checks the auto-picked period as well as explicit ones (the auto-pick
-      // floors at 3600s, so it is not safe by construction for very wide
-      // ranges).
-      //
-      // `callerCap` is the caller's own bound on the response (see the note on
-      // CLOUDWATCH_MAX_DATAPOINTS): with maxDataPoints set, CloudWatch coarsens
-      // the period and pages the rest, so no more than that many points come
-      // back and the raw estimate is an over-count. Clamping to it on BOTH arms
-      // -- per query and the batch aggregate -- means a bounded request is never
-      // rejected on an estimate that cannot happen, while an unbounded one
-      // (callerCap = Infinity, the clamp a no-op) still gets the hard rejection.
-      // A maxDataPoints above the ceiling CloudWatch itself enforces clamps to a
-      // still-over-cap number and correctly bounces here.
+      // Validate each period's shape, and the datapoint volume against the page
+      // ceiling. `callerCap` is the page size CloudWatch will use (see the note
+      // on CLOUDWATCH_MAX_DATAPOINTS): the caller's maxDataPoints, or the
+      // ceiling itself when unset, since that is CloudWatch's default. No more
+      // than that many points come back in one response and the rest is paged,
+      // so the estimate is clamped to it on BOTH arms -- per query and the batch
+      // aggregate (the ceiling is per REQUEST). Only a maxDataPoints above the
+      // ceiling leaves the clamped estimate over it, and that request bounces
+      // here. The auto-picked period is checked like an explicit one (it floors
+      // at 3600s, so it is not safe by construction for very wide ranges).
       const rangeSeconds = (endDate.getTime() - startDate.getTime()) / 1000;
       const periodSeconds = pickAutoPeriodSeconds(startDate.getTime(), endDate.getTime());
-      const callerCap = i.maxDataPoints ?? Number.POSITIVE_INFINITY;
-      const overCapHint =
-        i.maxDataPoints !== undefined
-          ? ` Note that maxDataPoints (${i.maxDataPoints}) is itself above the cap, so it does not bound this request below it.`
-          : "";
+      const callerCap = i.maxDataPoints ?? CLOUDWATCH_MAX_DATAPOINTS;
+      // Only reachable with a maxDataPoints above the ceiling (see callerCap).
+      const overCapHint = ` maxDataPoints (${i.maxDataPoints}) is itself above the cap, so it does not bound this request below it: lower it to at most ${CLOUDWATCH_MAX_DATAPOINTS}, or omit it, and CloudWatch pages the response (resume with nextToken).`;
       let totalDatapoints = 0;
       for (const q of i.queries) {
         if (q.period !== undefined && !isValidPeriod(q.period)) {
@@ -503,7 +512,7 @@ export const metricsTools: readonly Tool[] = [
             q.period !== undefined ? `period ${q.period}s` : `the auto-picked period ${effectivePeriod}s`;
           return {
             ok: false,
-            error: `Query '${q.id}' with ${periodPhrase} over the requested range (${startDate.toISOString()} to ${endDate.toISOString()}) would request ${datapoints} datapoints, exceeding CloudWatch's per-request cap of ${CLOUDWATCH_MAX_DATAPOINTS}. Widen the period, narrow the time range, or set maxDataPoints to have CloudWatch page the response (resume with nextToken).${overCapHint}`,
+            error: `Query '${q.id}' with ${periodPhrase} over the requested range (${startDate.toISOString()} to ${endDate.toISOString()}) would request ${datapoints} datapoints, exceeding CloudWatch's per-request cap of ${CLOUDWATCH_MAX_DATAPOINTS}. Widen the period or narrow the time range.${overCapHint}`,
           };
         }
         totalDatapoints += datapoints;
@@ -511,7 +520,7 @@ export const metricsTools: readonly Tool[] = [
       if (Math.min(totalDatapoints, callerCap) > CLOUDWATCH_MAX_DATAPOINTS) {
         return {
           ok: false,
-          error: `These ${i.queries.length} queries would request ${totalDatapoints} datapoints in a single GetMetricData call over the requested range (${startDate.toISOString()} to ${endDate.toISOString()}), exceeding CloudWatch's per-request cap of ${CLOUDWATCH_MAX_DATAPOINTS}. The cap applies to the whole request, not to each query. Widen the periods, narrow the time range, set maxDataPoints to have CloudWatch page the response, or split the queries across calls.${overCapHint}`,
+          error: `These ${i.queries.length} queries would request ${totalDatapoints} datapoints in a single GetMetricData call over the requested range (${startDate.toISOString()} to ${endDate.toISOString()}), exceeding CloudWatch's per-request cap of ${CLOUDWATCH_MAX_DATAPOINTS}. The cap applies to the whole request, not to each query. Widen the periods, narrow the time range, or split the queries across calls.${overCapHint}`,
         };
       }
 
@@ -550,6 +559,8 @@ export const metricsTools: readonly Tool[] = [
         outputFormat: "json",
         params,
         extraFlags: ["--no-paginate"],
+        // A client cancel kills the call instead of letting it run to timeoutMs.
+        signal: ctx?.signal,
       });
 
       if (!result.ok) {

@@ -39,6 +39,8 @@ import { compareVersions, isMainModule, readFloor } from "./check-oam-floor.mjs"
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const launcher = join(repoRoot, "bin", "aws-mcp.mjs");
+/** Per-leg wall-clock limit for the mcp-compliance run (10 min). */
+const LEG_TIMEOUT_MS = 10 * 60_000;
 
 function complianceBin() {
   // Read off disk, not require.resolve: the package's `exports` map does not
@@ -148,8 +150,16 @@ function main() {
       stdio: "inherit",
       env,
       windowsHide: true,
+      // A wedged server or harness must not hang release.sh forever: 10 min per
+      // leg is far past a healthy run, and a leg that hits it FAILS.
+      timeout: LEG_TIMEOUT_MS,
     });
-    if (r.error || r.status !== 0) {
+    if (r.error?.code === "ETIMEDOUT") {
+      console.error(
+        `check-compliance: AWS_MCP_RUNTIME=${runtime} did not finish within ${LEG_TIMEOUT_MS / 60_000} min -- killed it; treating the leg as FAILED`,
+      );
+      failed = true;
+    } else if (r.error || r.status !== 0) {
       console.error(`check-compliance: AWS_MCP_RUNTIME=${runtime} failed (${r.error?.message ?? `exit ${r.status}`})`);
       failed = true;
     }

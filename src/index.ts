@@ -7,8 +7,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { types } from "node:util";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { envLookup } from "./aws-spawn.js";
 import { guardUndeclaredArguments } from "./request-guard.js";
 import { SERVER_INSTRUCTIONS } from "./server-instructions.js";
+import { shutdownLoginSessions } from "./sso.js";
 import { assumeTools } from "./tools/assume.js";
 import { authTools } from "./tools/auth.js";
 import { callTools } from "./tools/call.js";
@@ -440,8 +442,8 @@ export function declaredArgumentsByTool(tools: readonly Tool[]): Map<string, Set
  * resolves from the working directory either.
  *
  * `env` and `platform` are parameters so the unit tests can drive both branches
- * on any host. The existing-value check upper-cases every key rather than
- * reading one spelling: a plain object is case-sensitive where win32's own
+ * on any host. The existing-value check goes through envLookup, which matches
+ * every casing on win32: a plain object is case-sensitive where win32's own
  * `process.env` is not, and a host may have set any casing.
  *
  * 2.4.0's absolute-path resolver makes this redundant for the calls this server
@@ -453,9 +455,7 @@ export function hardenWindowsExeSearch(
   platform: NodeJS.Platform = process.platform,
 ): void {
   if (platform !== "win32") return;
-  for (const key of Object.keys(env)) {
-    if (key.toUpperCase() === "NODEFAULTCURRENTDIRECTORYINEXEPATH") return;
-  }
+  if (envLookup(env, "NoDefaultCurrentDirectoryInExePath", platform) !== undefined) return;
   env.NoDefaultCurrentDirectoryInExePath = "1";
 }
 
@@ -504,6 +504,22 @@ if (isEntryPoint) {
   // strips them unread. Declared arguments are never measured, so large real
   // inputs are unaffected; see request-guard.ts.
   guardUndeclaredArguments(transport, declaredArgumentsByTool(allTools));
+  // When the client goes away, take any in-flight `aws sso login` children and
+  // their timers with us, so a browser-login poll does not outlive the session
+  // as an orphan. Two signals, because the SDK's stdio transport does not close
+  // itself on stdin EOF: the protocol's onclose (an explicit close), and stdin
+  // ending (the host exited or closed the pipe). Whichever fires first runs it,
+  // once. No process.exit here: the event loop drains and the process ends on
+  // its own once nothing is left holding it open.
+  let loginSessionsShutDown = false;
+  const onClientGone = (): void => {
+    if (loginSessionsShutDown) return;
+    loginSessionsShutDown = true;
+    shutdownLoginSessions();
+  };
+  server.server.onclose = onClientGone;
+  process.stdin.once("end", onClientGone);
+  process.stdin.once("close", onClientGone);
   // Non-top-level-await form so the CJS bundle (esbuild, for the oam binary)
   // builds -- CJS output cannot emit top-level await.
   server

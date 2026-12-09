@@ -654,6 +654,15 @@ export const lambdaTools: readonly Tool[] = [
           outputFormat: "json",
           extraFlags,
           ...(payloadArg ? { trustedParamFileArgs: [payloadArg] } : {}),
+          // Forwarded deliberately. Killing the CLI cannot re-run or undo the
+          // invoke (AWS_MAX_ATTEMPTS=1 above keeps it at-most-once), and a
+          // synchronous invoke that already went out finishes server-side
+          // regardless -- so a cancel loses only the response, which the client
+          // that cancelled is no longer waiting for. Not forwarding would hold
+          // the CLI for up to 15 minutes to produce a result nobody reads.
+          // runAwsCall's cancelled message already tells the caller the request
+          // may have reached AWS.
+          signal: ctx?.signal,
         });
 
         if (!result.ok) {
@@ -702,7 +711,8 @@ export const lambdaTools: readonly Tool[] = [
             ok: false,
             error: result.error,
             errorKind: result.kind,
-            suggestion: result.suggestion,
+            // Absent rather than explicitly undefined, matching aws-cli.ts.
+            ...(result.suggestion !== undefined ? { suggestion: result.suggestion } : {}),
             rawBody: result.rawStderr || result.rawStdout,
           };
         }

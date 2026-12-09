@@ -52,8 +52,15 @@ const EXPIRY_SKEW_GRACE_MS = 60_000;
  * and a token with seconds left would race them -- the first list-accounts
  * succeeds, the per-account role calls fail as Unauthorized, and the result is
  * a confusing half-list. Better to ask for a fresh login up front.
+ *
+ * Sized against the CONSUMER's budget, not a guess: account/role discovery
+ * (sso-discovery.ts) may run for up to its OVERALL_DEADLINE_MS (120 s), so a
+ * token handed out with less than that left can die mid-fan-out and produce
+ * exactly the half-list above. 180 s = that deadline plus a minute of margin.
+ * Exported so sso-token.test.ts can pin the relation -- raise this whenever the
+ * discovery deadline goes up.
  */
-const ACCESS_TOKEN_MIN_REMAINING_MS = 60_000;
+export const ACCESS_TOKEN_MIN_REMAINING_MS = 180_000;
 
 /** Where the CLI caches SSO tokens. Resolved per call; see the file header. */
 export function defaultCacheDir(): string {
@@ -204,8 +211,8 @@ function readTokenFile(path: string, startUrl: string): { accessToken: string; e
  * return value in a ToolResult.
  *
  * The bearer token for `sso-session <ssoSession>`, or null when there is no
- * usable one (absent, for a different start URL, expired or within a minute of
- * it).
+ * usable one (absent, for a different start URL, expired, or with less than
+ * ACCESS_TOKEN_MIN_REMAINING_MS left).
  *
  * Lookup order mirrors the CLI: `sha1(<session name>).json` is the modern
  * sso-session cache key, so it is tried first. If it is missing or unusable the

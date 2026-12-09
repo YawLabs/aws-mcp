@@ -65,9 +65,13 @@ export function expandVars(
   });
 }
 
-/** os.path.expanduser for the forms botocore users write: `~`, `~/x`, `~\x`. */
-function expandUser(value: string): string {
+/**
+ * os.path.expanduser for the forms botocore users write: `~`, `~/x`, and on
+ * Windows `~\x`. posixpath.expanduser only splits at `/`, so on POSIX `~\x` is
+ * a literal (if odd) relative name and is left alone. Exported for tests.
+ */
+export function expandUser(value: string, win32 = process.platform === "win32"): string {
   if (value === "~") return homedir();
-  if (value.startsWith("~/") || value.startsWith("~\\")) return join(homedir(), value.slice(2));
+  if (value.startsWith("~/") || (win32 && value.startsWith("~\\"))) return join(homedir(), value.slice(2));
   return value;
 }

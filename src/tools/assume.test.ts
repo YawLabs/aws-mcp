@@ -388,10 +388,10 @@ describe("aws_assume_role handler (fake-aws integration)", () => {
     assert.match(r.rawBody ?? "", /AccessDenied/);
   });
 
-  it("leaves errorKind UNSET when the handler rejects a malformed roleArn before any CLI call", async () => {
-    // NEGATIVE contract: the handler's own validation never reaches runAwsCall,
-    // so nothing classified this. Absent means "unclassified" -- never
-    // "nonzero_exit", and never a manufactured "bad_input".
+  it("classifies a malformed roleArn rejected before any CLI call as bad_input", async () => {
+    // The handler's own validation never reaches runAwsCall, so the kind is the
+    // handler's: bad_input, the same kind every other locally rejected input
+    // carries -- never "nonzero_exit".
     const r = (await tool.handler({ roleArn: "not-an-arn", sessionName: "sess" } as never)) as {
       ok: boolean;
       error?: string;
@@ -400,7 +400,7 @@ describe("aws_assume_role handler (fake-aws integration)", () => {
     };
     assert.equal(r.ok, false);
     assert.match(r.error ?? "", /Invalid roleArn/);
-    assert.equal(r.errorKind, undefined);
+    assert.equal(r.errorKind, "bad_input");
     assert.equal(r.suggestion, undefined);
   });
 
@@ -412,6 +412,7 @@ describe("aws_assume_role handler (fake-aws integration)", () => {
     } as never);
     assert.equal(r.ok, false);
     assert.match(r.error ?? "", /incomplete credentials/i);
+    assert.equal(r.errorKind, "bad_output");
   });
 
   it("rejects an invalid sourceProfile with a sourceProfile-named error (not the generic 'profile' message)", async () => {

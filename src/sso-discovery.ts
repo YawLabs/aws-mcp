@@ -39,8 +39,10 @@ import { envWithoutProfile, isValidAccountId } from "./sso-config.js";
  *  in flight keeps a 100-account org to a few seconds without tripping it. */
 const ROLE_CONCURRENCY = 6;
 /** Whole-call budget. Accounts not reached by then come back with a rolesError
- *  instead of the call hanging for minutes on a very large org. */
-const OVERALL_DEADLINE_MS = 120_000;
+ *  instead of the call hanging for minutes on a very large org. Must stay below
+ *  sso-token.ts ACCESS_TOKEN_MIN_REMAINING_MS (pinned by sso-token.test.ts), so
+ *  the token cannot expire before this deadline does. */
+export const OVERALL_DEADLINE_MS = 120_000;
 /** Defensive pagination cap. The CLI auto-paginates, so a nextToken should
  *  never come back at all; if one does, 50 pages is far past any real org. */
 const MAX_PAGES = 50;

@@ -225,7 +225,7 @@ describe("summarizePatch", () => {
     );
     assert.equal(changes.length, 2);
     assert.deepEqual(changes[0], { op: "replace", path: "/X", before: 0, after: 1 });
-    assert.deepEqual(changes[1], { op: "replace", path: "/X", before: 0, after: 2 });
+    assert.deepEqual(changes[1], { op: "replace", path: "/X", before: 1, after: 2 });
   });
 
   it("reports remove-then-add at same path with op 0 after = undefined", () => {
@@ -243,7 +243,7 @@ describe("summarizePatch", () => {
     );
     assert.equal(changes.length, 2);
     assert.deepEqual(changes[0], { op: "remove", path: "/X", before: "old", after: undefined });
-    assert.deepEqual(changes[1], { op: "add", path: "/X", before: "old", after: "new" });
+    assert.deepEqual(changes[1], { op: "add", path: "/X", before: undefined, after: "new" });
   });
 });
 
@@ -432,7 +432,11 @@ describe("summarizePatch -- per-op replay perf refactor", () => {
     let slowWorking: unknown = clone(before);
     const slowChanges: PatchChange[] = [];
     for (const op of ops) {
-      const beforeAt = resolvePointer(before, op.path);
+      // `before` is read from the working copy as it stands just before this
+      // op applies; an `add` into an array displaces nothing, so it has none.
+      const slash = op.path.lastIndexOf("/");
+      const parentIsArray = Array.isArray(resolvePointer(slowWorking, op.path.slice(0, slash)));
+      const beforeAt = op.op === "add" && parentIsArray ? undefined : resolvePointer(slowWorking, op.path);
       // Slow: re-clone working copy through the public API each op.
       slowWorking = applyJsonPatch(slowWorking, [op]);
       let afterAt = resolvePointer(slowWorking, op.path);

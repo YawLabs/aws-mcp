@@ -457,6 +457,7 @@ export const ssoSetupTools: readonly Tool[] = [
       const names = entries.map((e, idx) => e.explicitName ?? derived[idx]);
 
       let plan: GeneratePlan;
+      let loginStarted = false;
       try {
         if (i.dryRun) {
           plan = planGenerate(readConfigText(s.configPath), s, entries, names, region);
@@ -465,6 +466,14 @@ export const ssoSetupTools: readonly Tool[] = [
           await withLockedAtomicWrite(
             s.configPath,
             (text) => {
+              // Re-checked under the lock: discovery above can take up to two
+              // minutes, and a login started in that window can rewrite
+              // sso_region in the block the same way the pre-check guards
+              // against. Abort the write rather than race it.
+              if (findActiveSession({ kind: "sso-session", name: s.ssoSession })) {
+                loginStarted = true;
+                return null;
+              }
               inner = planGenerate(text, s, entries, names, region);
               return inner.text;
             },
@@ -473,7 +482,14 @@ export const ssoSetupTools: readonly Tool[] = [
           plan = inner as unknown as GeneratePlan;
         }
       } catch (err) {
-        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        return { ok: false, errorKind: "unexpected", error: err instanceof Error ? err.message : String(err) };
+      }
+      if (loginStarted) {
+        return {
+          ok: false,
+          errorKind: "bad_input",
+          error: `A login for sso-session '${s.ssoSession}' started while profiles were being discovered; nothing was written. Finish it with aws_login_complete (or let it expire), then retry.`,
+        };
       }
 
       // Managed profiles for this session whose assignment is gone (revoked, or

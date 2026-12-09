@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { type AwsCallFailure, runAwsCall } from "../aws-cli.js";
-import { failureToolResult, type Tool, type ToolResult } from "./tool.js";
+import { failureToolResult, type Tool, type ToolContext, type ToolResult } from "./tool.js";
 
 /** The AWS CLI v2's exit code for every argument-parsing failure: argparser.py
  * `self.exit(252, ...)` since 2.0.0; measured on 2.22.0 and 2.34.3. */
@@ -36,10 +36,13 @@ const ARG_TOKEN_RE = /^(?:--[a-z0-9][a-z0-9-]*|[a-z][a-z0-9_]*)$/;
 // subcommand: Found invalid choice '{"InstanceIds":["i-1"]}'` on 2.34.3.
 // Recognized on the leading `{` of our own payload, which is what distinguishes
 // this from a genuinely mistyped waiter name -- errors.ts declines the shape for
-// the same reason and leaves the remedy here. `subcommand` is the only dest this
+// the same reason and leaves the remedy here. Params too large for argv go as
+// `--cli-input-json file://<temp>` instead (aws-cli.ts), and then the invalid
+// choice argparse reports is that `file://` value, so it is matched too; a
+// waiter name can never start with `file://`. `subcommand` is the only dest this
 // reaches: `command` and `operation` are filled by aws_call's own two inputs,
 // and an empty `operation` is rejected before the spawn (all measured).
-const JSON_AS_SUBCOMMAND_RE = /argument subcommand: Found invalid choice '\{/;
+const JSON_AS_SUBCOMMAND_RE = /argument subcommand: Found invalid choice '(?:\{|file:\/\/)/;
 
 // The way out, for the handful of unreachable commands a model actually asks
 // for. Keyed "<service> <operation>" on the same tokenization runAwsCall uses.
@@ -175,7 +178,7 @@ export const callTools: readonly Tool[] = [
   {
     name: "aws_call",
     description:
-      "Run an arbitrary AWS API operation via the aws CLI. Use kebab-case service and operation names as in `aws help` (service='s3api', operation='list-buckets'). Pass params as a JSON object using the AWS API's PascalCase keys (e.g. {Bucket: 'foo'}); they go through --cli-input-json. Session profile/region (from aws_session_set) are used by default; override per-call when needed. Hand-written CLI commands (aws s3 cp/ls/sync, aws logs tail) and operations that stream their response to an output file (s3api get-object, bedrock-runtime invoke-model, bedrock-agentcore invoke-agent-runtime, lambda invoke) do not accept --cli-input-json and cannot run here -- use aws_lambda_invoke or aws_logs_tail where they exist, bedrock-runtime converse for text inference, otherwise your shell. Waiters work: operation 'wait instance-running'. Blob-typed members of params (KMS Plaintext, Kinesis Data, DynamoDB B) take base64 -- the server runs the CLI with --cli-binary-format base64 whatever your AWS config says. Returns parsed JSON output by default, plus the literal command that was run.",
+      "Run an arbitrary AWS API operation via the aws CLI. Use kebab-case service and operation names as in `aws help` (service='s3api', operation='list-buckets'). Pass params as a JSON object keyed by API member names (PascalCase for most services, e.g. {Bucket: 'foo'}; camelCase for some, e.g. bedrock-runtime's {modelId}); they go through --cli-input-json. Session profile/region (from aws_session_set) are used by default; override per-call when needed. Hand-written CLI commands (aws s3 cp/ls/sync, aws logs tail) and operations that stream their response to an output file (s3api get-object, bedrock-runtime invoke-model, bedrock-agentcore invoke-agent-runtime, lambda invoke) do not accept --cli-input-json and cannot run here -- use aws_lambda_invoke or aws_logs_tail where they exist, bedrock-runtime converse for text inference, otherwise your shell. Waiters work: operation 'wait instance-running'. Blob-typed members of params (KMS Plaintext, Kinesis Data, DynamoDB B) take base64 -- the server runs the CLI with --cli-binary-format base64 whatever your AWS config says. Returns parsed JSON output by default, plus the literal command that was run.",
     annotations: {
       title: "Call an AWS API operation",
       // The operation being called determines read-only/destructive, and we
@@ -210,7 +213,7 @@ export const callTools: readonly Tool[] = [
         .record(z.string(), z.unknown())
         .optional()
         .describe(
-          "Operation parameters as a JSON object (AWS API schema, PascalCase keys). E.g. {Bucket: 'foo', Key: 'bar'}.",
+          "Operation parameters as a JSON object keyed by API member names (PascalCase for most services, camelCase for some, e.g. bedrock-runtime). E.g. {Bucket: 'foo', Key: 'bar'}.",
         ),
       query: z
         .string()
@@ -231,7 +234,7 @@ export const callTools: readonly Tool[] = [
         .optional()
         .describe("Timeout in milliseconds. Default 60000 (60s). Raise for slow ops; lower to fail fast."),
     }),
-    handler: async (input: unknown): Promise<ToolResult> => {
+    handler: async (input: unknown, ctx?: ToolContext): Promise<ToolResult> => {
       const i = input as {
         service: string;
         operation: string;
@@ -251,6 +254,7 @@ export const callTools: readonly Tool[] = [
         region: i.region,
         outputFormat: i.outputFormat,
         timeoutMs: i.timeoutMs,
+        signal: ctx?.signal,
       });
       if (!result.ok) {
         // errorKind forwards runAwsCall's classification; the hint does not

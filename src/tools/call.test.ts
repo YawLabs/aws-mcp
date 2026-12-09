@@ -63,6 +63,20 @@ describe("aws_call handler — success envelope vs rawBody fallback (fake-aws)",
     assert.match(r.data?.command ?? "", /list-buckets/);
   });
 
+  it("forwards the MCP cancellation signal to runAwsCall", async () => {
+    // A scenario that would succeed: only a forwarded, already-aborted signal
+    // can turn this into `cancelled` (runAwsCall checks it before spawning).
+    process.env.AWS_MCP_FAKE_SCENARIO = "call_json_success";
+    const ac = new AbortController();
+    ac.abort();
+    const r = await tool.handler(
+      { service: "s3api", operation: "list-buckets" },
+      { reportProgress: () => {}, signal: ac.signal },
+    );
+    assert.equal(r.ok, false);
+    assert.equal(r.errorKind, "cancelled");
+  });
+
   it("passes through a null result on an empty-stdout success (put-/tag- style ops)", async () => {
     process.env.AWS_MCP_FAKE_SCENARIO = "call_empty_success";
     const r = (await tool.handler({ service: "iam", operation: "tag-role" })) as {
@@ -467,6 +481,31 @@ describe("cliArgParseHint — classifying a real AWS CLI argparse failure", () =
       assert.doesNotMatch(hint ?? "", /InstanceIds/);
       // Appending the waiter name works, so this is not the unreachable class.
       assert.doesNotMatch(hint ?? "", /cannot run through aws_call/);
+    });
+
+    it("tells a subcommand-GROUP call to name the subcommand when params went through a file:// temp file", () => {
+      // Params too large for argv go as `--cli-input-json file://<temp>`
+      // (aws-cli.ts), so argparse's invalid choice is that path, not `{`.
+      for (const choice of [
+        "file:///tmp/aws-mcp-params-abc/params.json",
+        "file://C:\\Temp\\aws-mcp-params-abc\\p.json",
+      ]) {
+        const hint = cliArgParseHint(
+          `\r\naws: [ERROR]: An error occurred (ParamValidation): argument subcommand: Found invalid choice '${choice}'${USAGE}`,
+          { service: "ec2", operation: "wait", ...sent },
+        );
+        assert.match(hint ?? "", /`aws ec2 wait` is a subcommand group, not an operation/, choice);
+      }
+    });
+
+    it("does not read a file:// invalid choice as a group call when no params were sent", () => {
+      assert.equal(
+        cliArgParseHint(
+          `\r\naws: [ERROR]: An error occurred (ParamValidation): argument subcommand: Found invalid choice 'file:///tmp/x.json'${USAGE}`,
+          { service: "ec2", operation: "wait", ...unsent },
+        ),
+        undefined,
+      );
     });
 
     it("leaves a genuinely mistyped waiter to parseAwsError's spelling remedy", () => {

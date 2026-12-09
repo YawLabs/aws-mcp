@@ -461,6 +461,22 @@ describe("redactDisplayArgs", () => {
     assert.equal(redacted[3], "<redacted len=13>");
   });
 
+  it("redacts the joined --flag=value form, keeping the flag and redacting only after the '='", () => {
+    const payload = JSON.stringify({ Password: "hunter2" });
+    const redacted = redactDisplayArgs([
+      "s3api",
+      "put-object",
+      `--cli-input-json=${payload}`,
+      "--access-token=SECRET-BEARER",
+      "--profile=prod",
+    ]);
+    assert.ok(!redacted.some((a) => a.includes("hunter2") || a.includes("SECRET-BEARER")));
+    assert.equal(redacted[2], `--cli-input-json=<redacted len=${payload.length}>`);
+    assert.equal(redacted[3], "--access-token=<redacted len=13>");
+    // An unrelated --flag=value passes through.
+    assert.equal(redacted[4], "--profile=prod");
+  });
+
   it("returns the input unchanged when --cli-input-json is absent", () => {
     const args = ["s3api", "list-buckets", "--profile", "prod"];
     assert.deepEqual(redactDisplayArgs(args), args);

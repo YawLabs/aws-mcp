@@ -391,6 +391,28 @@ describe("aws_multi_region input bounds (regression)", () => {
     assert.match(res.error ?? "", /Invalid profile name '--query=evil'/);
   });
 
+  it("rejects a malformed service or operation ONCE for the batch, before any spawn", async () => {
+    // A CLI that cannot spawn: a per-region check would surface as N spawn
+    // errors inside an ok:true envelope instead of this batch-level bad_input.
+    const prev = process.env.AWS_MCP_TEST_AWS_COMMAND;
+    process.env.AWS_MCP_TEST_AWS_COMMAND = join(tmpdir(), `no-such-aws-${randomUUID()}`);
+    try {
+      for (const bad of [
+        { service: "S3 API", operation: "list-buckets" },
+        { service: "s3api", operation: "list-buckets; rm" },
+        { service: "s3api", operation: "" },
+      ]) {
+        const res = await tool.handler({ ...bad, regions: ["us-east-1", "us-west-2"], profile: "default" });
+        assert.equal(res.ok, false, `${JSON.stringify(bad)} must fail the whole batch`);
+        assert.equal(res.errorKind, "bad_input");
+        assert.match(res.error ?? "", /Invalid service|Invalid operation token|Operation is empty/);
+      }
+    } finally {
+      if (prev === undefined) delete process.env.AWS_MCP_TEST_AWS_COMMAND;
+      else process.env.AWS_MCP_TEST_AWS_COMMAND = prev;
+    }
+  });
+
   it("checks the RESOLVED profile, so a bad AWS_PROFILE fails once too", async () => {
     const prev = process.env.AWS_PROFILE;
     process.env.AWS_PROFILE = "--query=evil";

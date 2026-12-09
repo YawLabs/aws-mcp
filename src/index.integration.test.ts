@@ -483,7 +483,8 @@ describe("spawned server — MCP handshake over stdio", () => {
     await withServer(async (server) => {
       await server.initialize();
       // aws_session_set validates before mutating and returns ok:false; that
-      // envelope has to reach the wire as isError:true + "Error: <msg>".
+      // envelope has to reach the wire as isError:true + "Error: <msg>", led by
+      // the errorKind line the handler's classification adds.
       // Purely local validation -- no AWS CLI is invoked.
       const reply = await server.request("tools/call", {
         name: "aws_session_set",
@@ -492,7 +493,7 @@ describe("spawned server — MCP handshake over stdio", () => {
       const result = toolResult(reply);
 
       assert.equal(result.isError, true, "an ok:false handler result must surface as isError:true");
-      assert.match(result.content[0].text, /^Error: Invalid region 'NOT A REGION'/);
+      assert.match(result.content[0].text, /^errorKind: bad_input\nError: Invalid region 'NOT A REGION'/);
     });
   });
 

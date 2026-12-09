@@ -593,19 +593,25 @@ describe("aws_logs_query — end to end against the fake CLI", () => {
     }
   });
 
-  it("brackets the truncated >= boundary: landing exactly ON the limit counts as truncated", async () => {
-    // The tool's own description tells callers to check `truncated` to decide
-    // whether more matched than came back, so a `>=` -> `>` regression makes a
-    // clipped result set report truncated:false and the agent draws a
-    // conclusion from a silently partial answer. logs_query_complete branches
-    // on argv and always returns its 2 rows regardless of the
-    // --cli-input-json payload, so `limit` is free to vary.
+  it("at the limit, lets a numeric recordsMatched decide: matched exactly limit is NOT truncated", async () => {
+    // The old rule was `rows.length >= limit`, so a query that matched exactly
+    // `limit` records reported truncated:true for a complete result. A numeric
+    // statistics.recordsMatched is the real count and settles it.
+    // logs_query_complete branches on argv and always returns its 2 rows with
+    // recordsMatched 2, regardless of the --cli-input-json payload, so `limit`
+    // is free to vary. (The no-recordsMatched fallback to `>= limit` needs a
+    // scenario with rows AND empty statistics; none exists yet.)
     process.env.AWS_MCP_FAKE_SCENARIO = "logs_query_complete";
     const atLimit = await queryTool.handler({ ...baseInput, limit: 2, pollIntervalMs: 500 });
     assert.equal(atLimit.ok, true, `expected ok, got: ${JSON.stringify(atLimit)}`);
-    const atLimitData = atLimit.data as { rowCount: number; truncated: boolean };
+    const atLimitData = atLimit.data as {
+      rowCount: number;
+      truncated: boolean;
+      statistics: { recordsMatched: unknown };
+    };
     assert.equal(atLimitData.rowCount, 2);
-    assert.equal(atLimitData.truncated, true, "rows.length === limit is truncated");
+    assert.equal(atLimitData.statistics.recordsMatched, 2);
+    assert.equal(atLimitData.truncated, false, "matched == returned == limit is complete");
 
     const underLimit = await queryTool.handler({ ...baseInput, limit: 3, pollIntervalMs: 500 });
     assert.equal(underLimit.ok, true);
@@ -739,6 +745,46 @@ describe("aws_logs_query — end to end against the fake CLI", () => {
     }
   });
 
+  it("repeats the caller's profile/region overrides in the resume hint", async () => {
+    // A query lives in one account and region: an aws_call without the same
+    // overrides would ask the session default for a queryId that is not there.
+    process.env.AWS_MCP_FAKE_SCENARIO = "logs_query_terminal_status";
+    process.env.AWS_MCP_FAKE_QUERY_STATUS = "Frobnicated";
+    try {
+      const overridden = await queryTool.handler({
+        ...baseInput,
+        pollIntervalMs: 500,
+        profile: "my-profile",
+        region: "eu-west-1",
+      });
+      assert.equal(overridden.ok, false);
+      assert.match(overridden.error ?? "", /params=\{queryId: 'q-term-1'\}, profile='my-profile', region='eu-west-1'/);
+
+      const plain = await queryTool.handler({ ...baseInput, pollIntervalMs: 500 });
+      assert.equal(plain.ok, false);
+      assert.match(plain.error ?? "", /7 days/);
+      assert.equal((plain.error ?? "").includes("profile='"), false, "no override, nothing to repeat");
+      assert.equal((plain.error ?? "").includes("region='"), false, "no override, nothing to repeat");
+    } finally {
+      delete process.env.AWS_MCP_FAKE_QUERY_STATUS;
+    }
+  });
+
+  it("forwards cancellation to start-query: an aborted signal sends nothing", async () => {
+    // The scenario's fall-through would reject any argv it does not expect; an
+    // already-aborted signal must stop runAwsCall before it spawns at all.
+    process.env.AWS_MCP_FAKE_SCENARIO = "logs_query_complete";
+    const controller = new AbortController();
+    controller.abort();
+    const r = await queryTool.handler(
+      { ...baseInput, pollIntervalMs: 500 },
+      { reportProgress: () => {}, signal: controller.signal },
+    );
+    assert.equal(r.ok, false);
+    assert.equal(r.errorKind, "cancelled");
+    assert.match(r.error ?? "", /sent nothing to AWS/);
+  });
+
   it("bails without polling when start-query returns no usable queryId", async () => {
     // Exists to stop the loop handing `--query-id undefined` to the CLI once
     // per attempt for the whole wait budget. Reachable from a CLI model that
@@ -804,6 +850,21 @@ describe("aws_logs_tail handler -- errorKind / suggestion forwarding", () => {
     // parseAwsError never runs -- the two fields are independent.
     assert.equal(r.suggestion, undefined);
     assert.match(r.error ?? "", /SSO session expired/);
+  });
+
+  it("forwards cancellation to the FilterLogEvents read", async () => {
+    // The handler used to take no ctx at all, so a client cancel ran the read
+    // to timeoutMs. An already-aborted signal must reach runAwsCall.
+    process.env.AWS_MCP_FAKE_SCENARIO = "call_access_denied";
+    const controller = new AbortController();
+    controller.abort();
+    const r = await handlerTool.handler(
+      { logGroupName: "/aws/lambda/my-fn", region: "us-east-1" },
+      { reportProgress: () => {}, signal: controller.signal },
+    );
+    assert.equal(r.ok, false);
+    assert.equal(r.errorKind, "cancelled");
+    assert.equal("suggestion" in r, false);
   });
 
   it("carries the classifier's own remedy for a CloudWatch Logs IAM refusal", async () => {

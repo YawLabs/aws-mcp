@@ -23,11 +23,10 @@
  * write doesn't throw, so without the loop the rename would publish a
  * truncated file through the very path that exists to prevent one.
  * The tmp file is opened with mode 0o600 and fchmod-ed to it before any byte
- * is written (a no-op on Windows; on oam the open mode alone does not stick --
- * see upsertProfile), so the credentials file inherits those permissions
- * through the rename -- matching the AWS CLI's own behavior. If anything
- * between the open and the rename
- * throws, the tmp file is unlinked: it holds all three plaintext credentials
+ * is written (a no-op on Windows; on oam before 0.19.1 the open mode alone did
+ * not stick -- see withLockedAtomicWrite), so the credentials file inherits
+ * those permissions through the rename -- matching the AWS CLI's own behavior.
+ * If anything between the open and the rename throws, the tmp file is unlinked: it holds all three plaintext credentials
  * under a name (`<path>.tmp-<pid>-<uuid>`) that no other cleanup path and no
  * human would ever think to look for.
  *
@@ -39,7 +38,14 @@
  * into a critical section.
  */
 
-import { detectEol, sectionName, splitSections, withLockedAtomicWrite } from "./ini-file.js";
+import {
+  detectEol,
+  optionDelimiterIndex,
+  rawSectionName,
+  sectionName,
+  splitSections,
+  withLockedAtomicWrite,
+} from "./ini-file.js";
 
 // Moved to ini-file.ts (shared with the config-file writer) and re-exported so
 // existing importers keep working.
@@ -69,7 +75,10 @@ function mergeProfileBody(existingBody: string, creds: AssumedCredentials): stri
   const updated: string[] = [];
   const seen = new Set<string>();
   for (const line of lines) {
-    const eqIdx = line.indexOf("=");
+    // Up to the earliest `=` or `:` -- RawConfigParser accepts both, so a
+    // hand-written `aws_access_key_id: AKIA...` is the same key (see
+    // optionDelimiterIndex).
+    const eqIdx = optionDelimiterIndex(line);
     if (eqIdx < 0) {
       updated.push(line);
       continue;
@@ -115,7 +124,12 @@ export function upsertProfileIntoText(text: string, profile: string, creds: Assu
   const eol = detectEol(text);
   const sections = splitSections(text);
   const targetHeader = `[${profile}]`;
-  const idx = sections.findIndex((s) => s.header === targetHeader || (s.header && sectionName(s.header) === profile));
+  // An exact (untrimmed) header first: configparser does not trim, so `[ p ]`
+  // and `[p]` are different sections, and normalizing the first beside the
+  // second would be a DuplicateSectionError. The trimmed match is only the
+  // fallback when no exact header exists.
+  const exact = sections.findIndex((s) => s.header !== null && rawSectionName(s.header) === profile);
+  const idx = exact >= 0 ? exact : sections.findIndex((s) => s.header !== null && sectionName(s.header) === profile);
   if (idx >= 0) {
     // A BOM-prefixed file's first header carries the U+FEFF; normalizing the
     // header must not drop it.

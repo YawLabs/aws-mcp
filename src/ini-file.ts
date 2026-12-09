@@ -114,16 +114,33 @@ export function splitSections(text: string): Section[] {
  * non-empty.
  */
 export function sectionName(header: string): string {
-  return (SECTION_HEADER_RE.exec(header)?.[1] ?? "").trim();
+  return rawSectionName(header).trim();
 }
 
 /**
- * Normalize a header's inner text the way botocore reads it: trim, then
- * collapse the whitespace between the `profile` / `sso-session` keyword and the
- * name. So `[profile  prod]` and `[ profile prod ]` are both `profile prod` --
- * botocore would treat either as THE prod profile, and a writer that thought
- * they were different would append a second `[profile prod]` that botocore
- * then merges unpredictably with the first.
+ * The header's inner text EXACTLY as RawConfigParser reads it -- untrimmed.
+ * configparser does not trim section names, so `[ mcp-dev ]` is the section
+ * ' mcp-dev ', distinct from `[mcp-dev]`, and a file may legally hold both.
+ * Writers match on this first and fall back to the trimmed {@link sectionName}
+ * only when no exact header exists: rewriting `[ mcp-dev ]` to `[mcp-dev]`
+ * beside an existing `[mcp-dev]` would make a DuplicateSectionError that breaks
+ * every CLI and SDK call.
+ */
+export function rawSectionName(header: string): string {
+  return SECTION_HEADER_RE.exec(header)?.[1] ?? "";
+}
+
+/**
+ * Normalize a header's inner text for a LOOSE match: trim, then collapse the
+ * whitespace between the `profile` / `sso-session` keyword and the name.
+ *
+ * The keyword collapse matches botocore, which shlex-splits a config section
+ * name: `[profile  prod]` IS the prod profile to it, and a writer that thought
+ * it different would append a second `[profile prod]` that botocore then lets
+ * shadow the first. The trim does NOT match botocore: configparser keeps the
+ * spaces, so `[ profile prod ]` does not start with `profile` and is no profile
+ * at all to botocore. The trim is tolerated only as a fallback -- findSection
+ * prefers an exact header match and uses this one only when there is none.
  */
 export function normalizeHeaderName(inner: string): string {
   return inner.trim().replace(/^(profile|sso-session)\s+/, "$1 ");
@@ -237,30 +254,58 @@ interface LocatedSection {
 }
 
 function findSection(lines: readonly RawLine[], header: string): LocatedSection | null {
+  // An exact (untrimmed) header first: configparser does not trim, so with both
+  // `[ profile x ]` and `[profile x]` in the file the exact one is the section
+  // the writer means. Only when there is none does the loose match apply.
   const want = normalizeHeaderName(header);
+  let start = -1;
+  let loose = -1;
   for (let i = 0; i < lines.length; i++) {
     const m = SECTION_HEADER_RE.exec(lines[i].content);
-    if (!m || normalizeHeaderName(m[1]) !== want) continue;
-    let end = i + 1;
-    while (end < lines.length && !SECTION_HEADER_RE.test(lines[end].content)) end++;
-    return { start: i, end };
+    if (!m) continue;
+    if (m[1] === header) {
+      start = i;
+      break;
+    }
+    if (loose < 0 && normalizeHeaderName(m[1]) === want) loose = i;
   }
-  return null;
+  if (start < 0) start = loose;
+  if (start < 0) return null;
+  let end = start + 1;
+  while (end < lines.length && !SECTION_HEADER_RE.test(lines[end].content)) end++;
+  return { start, end };
 }
 
-/** Key of a `key = value` line, lowercased (botocore's RawConfigParser
- *  lowercases option names), or null for comments, blanks and junk. */
+/**
+ * Index of the delimiter that ends an option name, or -1. RawConfigParser
+ * accepts BOTH `=` and `:` (its OPTCRE is non-greedy up to `[=:]`), so the key
+ * runs up to the EARLIEST of the two: `aws_access_key_id: AKIA...` is the key
+ * `aws_access_key_id`, and `aws_session_token: IQo...==` is not a key ending in
+ * `: IQo...`. Splitting on `=` alone missed the colon form, so a writer appended
+ * a second copy of the key -- DuplicateOptionError on every CLI call.
+ */
+export function optionDelimiterIndex(line: string): number {
+  const eq = line.indexOf("=");
+  const colon = line.indexOf(":");
+  if (eq < 0) return colon;
+  if (colon < 0) return eq;
+  return Math.min(eq, colon);
+}
+
+/** Key of a `key = value` (or `key: value`) line, lowercased (botocore's
+ *  RawConfigParser lowercases option names), or null for comments, blanks and
+ *  junk. */
 function lineKey(content: string): string | null {
   const t = content.trim();
   if (!t || t.startsWith("#") || t.startsWith(";")) return null;
-  const eq = t.indexOf("=");
-  if (eq <= 0) return null;
-  return t.slice(0, eq).trim().toLowerCase();
+  const at = optionDelimiterIndex(t);
+  if (at <= 0) return null;
+  return t.slice(0, at).trim().toLowerCase();
 }
 
 function lineValue(content: string): string {
-  const eq = content.indexOf("=");
-  return eq < 0 ? "" : content.slice(eq + 1).trim();
+  const at = optionDelimiterIndex(content);
+  return at < 0 ? "" : content.slice(at + 1).trim();
 }
 
 /** Is the section body between `start+1` and `end` marked as aws-mcp's? */
@@ -674,7 +719,7 @@ function releaseLock(lockPath: string): void {
  * file and propagates -- an error beats a hung call, and beats a truncated
  * file.
  */
-function writeAllSync(fd: number, text: string): void {
+export function writeAllSync(fd: number, text: string): void {
   const buf = Buffer.from(text, "utf-8");
   let written = 0;
   while (written < buf.byteLength) {
@@ -703,6 +748,28 @@ async function renameWithRetry(from: string, to: string): Promise<void> {
     if (process.platform !== "win32" || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) throw err;
     await delay(100);
     renameSync(from, to);
+  }
+}
+
+/**
+ * Decode `buf` as UTF-8, refusing rather than repairing invalid bytes.
+ *
+ * readFileSync(path, "utf-8") silently turns every invalid sequence into
+ * U+FFFD, and the rewrite would then publish those replacement characters over
+ * the user's original bytes -- a Latin-1 comment, or a value pasted from a
+ * cp1252 editor, corrupted for good by a tool that only meant to touch one
+ * section. A fatal decoder throws instead, and the write is refused with the
+ * file named, so nothing is lost. ignoreBOM keeps a leading UTF-8 BOM in the
+ * string as U+FEFF (the default would strip it), so it is re-emitted
+ * byte-for-byte as it was with readFileSync. Exported for tests.
+ */
+export function decodeUtf8Strict(buf: Uint8Array, path: string): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buf);
+  } catch {
+    throw new Error(
+      `Refusing to rewrite ${path}: it is not valid UTF-8, and rewriting it would replace the invalid bytes for good. Re-save the file as UTF-8 and retry.`,
+    );
   }
 }
 
@@ -798,8 +865,10 @@ function resolveWriteTarget(path: string, budget = { hops: MAX_SYMLINK_HOPS }): 
  * written (a no-op on Windows; on oam before 0.19.1 the open mode alone did not
  * stick), so the destination inherits those permissions through the rename --
  * matching the AWS CLI's own behavior. If anything between the open and the
- * rename throws -- including assertPrivateMode or `transform` itself -- the tmp
- * file is unlinked and the lock released, so nothing is stranded.
+ * rename throws -- assertPrivateMode included -- the tmp file is unlinked and the
+ * lock released, so nothing is stranded. `transform` (and the read before it)
+ * runs before the tmp file exists: a throw there leaves no tmp file behind and
+ * only releases the lock.
  *
  * The fchmod is not redundant belt-and-braces: open's mode argument is honoured
  * by node (and only ever narrowed by umask, never widened), but oam before
@@ -838,7 +907,7 @@ export async function withLockedAtomicWrite(
   const lockPath = `${path}.lock`;
   await acquireLock(lockPath, opts.lockSeam);
   try {
-    const existing = existsSync(path) ? readFileSync(path, "utf-8") : "";
+    const existing = existsSync(path) ? decodeUtf8Strict(readFileSync(path), path) : "";
     // Inside the lock, so the transform sees the text it is about to replace --
     // a plan computed from an earlier read would be a lost update.
     const nextText = transform(existing);

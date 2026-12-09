@@ -8,7 +8,12 @@
 # There is no CI mode: this repo has no CI by design, so the workstation is
 # always the publisher. An ambient CI=true is ignored.
 #
-# If interrupted, re-run with the same version — each step is idempotent.
+# If interrupted, re-run with the same version: every step checks the state an
+# earlier run left (package.json version, the tag on HEAD and on origin, the
+# version on npm, the GitHub release, the registry entry) and skips what is
+# already done. A re-run requires a tree that is clean apart from the bump files
+# (package.json, package-lock.json, CHANGELOG.md, server.json) and a local tag,
+# if any, that points at HEAD -- otherwise it stops rather than guess.
 # =============================================================================
 
 set -euo pipefail
@@ -22,8 +27,17 @@ NC='\033[0m'
 
 step() { echo -e "\n${CYAN}=== [$1/$TOTAL_STEPS] $2 ===${NC}"; }
 info() { echo -e "${GREEN}  ✓ $1${NC}"; }
-warn() { echo -e "${YELLOW}  ! $1${NC}"; }
+# RELEASE_WARNINGS counts warnings so the final line cannot say "successfully"
+# over one. Only calls in this shell count -- not ones inside a ( ) subshell.
+RELEASE_WARNINGS=0
+warn() { RELEASE_WARNINGS=$((RELEASE_WARNINGS + 1)); echo -e "${YELLOW}  ! $1${NC}"; }
 fail() { echo -e "${RED}  ✗ $1${NC}"; exit 1; }
+
+# Temp files and dirs to remove on exit, however the script ends. One EXIT trap
+# for all of them: a second `trap ... EXIT` would replace the first.
+CLEANUP_PATHS=()
+cleanup_paths() { [ "${#CLEANUP_PATHS[@]}" -eq 0 ] || rm -rf "${CLEANUP_PATHS[@]}"; }
+trap cleanup_paths EXIT
 
 # --- CHANGELOG promotion (ported from ctxlint) ---------------------------
 # These scripts never promoted the [Unreleased] heading, so documented work
@@ -134,7 +148,10 @@ promote_changelog() {
     warn "CHANGELOG.md has no [Unreleased] content -- writing [${VERSION}] from the commit subjects since ${prev:-the first commit}; edit it if they undersell the release"
     # Insert below an empty [Unreleased] heading, else above the first version
     # heading, else at the end of the file.
-    awk -v heading="$heading" -v body="$body" '
+    # The body goes through the environment, not -v: awk -v processes escape
+    # sequences, so a subject naming C:\Users or carrying \t came out mangled.
+    CHANGELOG_BODY="$body" awk -v heading="$heading" '
+      BEGIN { body = ENVIRON["CHANGELOG_BODY"] }
       !done && index($0, "## [Unreleased]") == 1 { print; print ""; print heading; print ""; print body; done=1; next }
       !done && /^## \[/ { print heading; print ""; print body; print ""; done=1 }
       { print }
@@ -156,17 +173,32 @@ assert_changelog_promoted() {
 }
 
 # Release notes for step 6: the version's changelog section, trimmed of the
-# blank lines around it; commit subjects only when there is no changelog.
+# blank lines around it. assert_changelog_promoted guarantees that section
+# whenever CHANGELOG.md exists; without one, the notes are the same generated
+# body promote_changelog would write, against the same previous tag
+# (changelog_prev_tag) -- one notion of "previous release", not two. Step 4
+# has verified that v${VERSION} is HEAD, so ..HEAD is ..v${VERSION}.
 release_notes() {
   local notes
   notes=$(changelog_section "$VERSION" | sed -e '/./,$!d' | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}')
   if changelog_nonempty "$notes"; then
     printf '%s\n' "$notes"
-  elif [ -n "${1:-}" ] && [ "$1" != "v${VERSION}" ]; then
-    git log --oneline "${1}..v${VERSION}" --no-decorate | sed 's/^[a-f0-9]* /- /'
   else
-    printf 'Initial release\n'
+    changelog_generated_body "$(changelog_prev_tag)"
   fi
+}
+
+# version_order A B: prints -1, 0 or 1 as A is below, equal to or above B,
+# comparing X.Y.Z numerically per field (so 2.10.0 > 2.9.0). node, not sort -V:
+# BSD sort on older macOS has no -V.
+version_order() {
+  node -e '
+    const p = (s) => s.split(".").map((n) => parseInt(n, 10) || 0);
+    const [a, b] = [p(process.argv[1]), p(process.argv[2])];
+    let r = 0;
+    for (let i = 0; i < 3 && r === 0; i++) r = a[i] < b[i] ? -1 : a[i] > b[i] ? 1 : 0;
+    process.stdout.write(String(r));
+  ' "$1" "$2"
 }
 
 # True when npm itself serves @yawlabs/aws-mcp@${VERSION}: a 200 from the
@@ -306,6 +338,14 @@ if [ "$RELEASE_BRANCH" != "main" ]; then
 fi
 
 CURRENT_VERSION=$(node -p "require('./package.json').version")
+# The version must move forward: equal is a resume of an interrupted run, lower
+# would publish a version below what package.json (and likely npm) already
+# carries.
+case "$(version_order "$VERSION" "$CURRENT_VERSION")" in
+  1 | 0) ;;
+  -1) fail "v${VERSION} is below the current v${CURRENT_VERSION} -- a release must be greater (or equal, to resume)." ;;
+  *) fail "Could not compare v${VERSION} with v${CURRENT_VERSION}" ;;
+esac
 # --- oam floor preflight -------------------------------------------------
 # The policy is that the launcher's floor is the latest oam release and the server
 # is verified on that one release. oam ships often enough that this goes stale
@@ -320,8 +360,19 @@ CURRENT_VERSION=$(node -p "require('./package.json').version")
 # deliberate way past it. A machine with no network is not a failure -- the check
 # says so and continues. Unconditional, like the Yaw MCP check below: a missing
 # checker is a broken tree, not a reason to skip the gate.
+#
+# The GitHub API read is authenticated with gh's token when GH_TOKEN is unset:
+# unauthenticated reads are rate-limited per IP (a 403). An error ANSWER prints
+# a WARNING that is counted here, unlike a plain offline machine.
 echo ""
-node scripts/check-oam-floor.mjs || fail "oam floor check failed -- see above. Set AWS_MCP_ALLOW_STALE_OAM=1 to release on the old floor deliberately."
+OAM_FLOOR_OUT=$(GH_TOKEN="${GH_TOKEN:-$(gh auth token 2>/dev/null || true)}" node scripts/check-oam-floor.mjs 2>&1) \
+  || { echo "$OAM_FLOOR_OUT"; fail "oam floor check failed -- see above. Set AWS_MCP_ALLOW_STALE_OAM=1 to release on the old floor deliberately."; }
+echo "$OAM_FLOOR_OUT"
+if echo "$OAM_FLOOR_OUT" | grep -q "WARNING"; then
+  warn "oam floor staleness was NOT checked -- see the WARNING above"
+elif echo "$OAM_FLOOR_OUT" | grep -q "STALE:"; then
+  warn "Releasing on a stale oam floor (AWS_MCP_ALLOW_STALE_OAM=1)"
+fi
 
 # The Yaw MCP floor: drift (YAW_MCP_MIN vs the README claim and the
 # @yawlabs/mcp-compliance devDependency) fails the release, and `npm test`
@@ -340,6 +391,15 @@ RESUMING=false
 
 if [ "$CURRENT_VERSION" = "$VERSION" ]; then
   RESUMING=true
+  # A resume may find the bump files modified (an earlier run stopped between
+  # step 3 and the commit), but nothing else: any other change would be swept
+  # into npm's tarball or left out of the tagged commit.
+  RESUME_DIRT=$(git status --porcelain -- . ':(exclude)package.json' ':(exclude)package-lock.json' \
+    ':(exclude)CHANGELOG.md' ':(exclude)server.json')
+  if [ -n "$RESUME_DIRT" ]; then
+    echo "$RESUME_DIRT"
+    fail "Resuming v${VERSION}, but the working tree has changes beyond the bump files (above). Commit or stash them first."
+  fi
   info "Already at v${VERSION} — resuming"
 else
   if [ -n "$(git status --porcelain)" ]; then
@@ -373,42 +433,56 @@ if [ "$RESUMING" != "true" ]; then
   fi
 fi
 
+# A version npm already serves was linted, tested and graded by the run that
+# published it, and nothing below can change what npm holds -- so a resume past
+# the publish skips steps 1-2 instead of spending minutes re-running them. Read
+# once here for both: a published version cannot become unpublished in between.
+if npm_version_live; then ALREADY_ON_NPM=true; else ALREADY_ON_NPM=false; fi
+
 step 1 "Lint"
-npm run lint || fail "Lint failed"
-info "Lint passed"
+if [ "$ALREADY_ON_NPM" = "true" ]; then
+  info "v${VERSION} is already live on npm -- skipping lint (it gated that publish)"
+else
+  npm run lint || fail "Lint failed"
+  info "Lint passed"
+fi
 
 step 2 "Test"
-npm run build || fail "Build failed"
-# There is no CI, so this is the only run of the whole suite that is guaranteed
-# to happen before a publish -- and the opt-in real-CLI suites
-# (*.realcli.test.ts, the ones that wait out real timeouts and retries) are the
-# only tests that check the fake CLI's claims against the AWS CLI actually
-# installed here. They add a minute or two and need nothing but loopback; the
-# fast real-CLI suites already run on every `npm test`. Respects an explicit
-# AWS_MCP_REAL_CLI_TESTS=0 for a box with no AWS CLI v2, where every such suite
-# skips itself anyway.
-export AWS_MCP_REAL_CLI_TESTS="${AWS_MCP_REAL_CLI_TESTS:-1}"
-npm test || fail "Tests failed"
-info "All tests passed"
-
-# MCP compliance, graded with @yawlabs/mcp-compliance (pinned in
-# devDependencies; see scripts/check-compliance.mjs), against the launcher under
-# AWS_MCP_RUNTIME=node and again under oam. A required-test failure stops the
-# release. A leg that could not run (package not installed, no oam on PATH)
-# exits 2 and is reported as a WARNING here -- never as a green step -- and
-# AWS_MCP_SKIP_COMPLIANCE=1 is the deliberate, loudly-reported way past it.
-if [ "${AWS_MCP_SKIP_COMPLIANCE:-}" = "1" ]; then
-  warn "AWS_MCP_SKIP_COMPLIANCE=1 -- MCP compliance NOT checked for this release"
+if [ "$ALREADY_ON_NPM" = "true" ]; then
+  info "v${VERSION} is already live on npm -- skipping build, tests and MCP compliance (they gated that publish)"
 else
-  # `|| status=$?`, not set +e: a bare failing command would still fire the ERR trap.
-  COMPLIANCE_STATUS=0
-  node scripts/check-compliance.mjs || COMPLIANCE_STATUS=$?
-  case "$COMPLIANCE_STATUS" in
-    0) info "MCP compliance passed (node and oam)" ;;
-    2) warn "MCP compliance only partly checked -- see the WARNING above" ;;
-    *) fail "MCP compliance failed -- see above. Set AWS_MCP_SKIP_COMPLIANCE=1 to release without it deliberately." ;;
-  esac
-fi
+  npm run build || fail "Build failed"
+  # There is no CI, so this is the only run of the whole suite that is guaranteed
+  # to happen before a publish -- and the opt-in real-CLI suites
+  # (*.realcli.test.ts, the ones that wait out real timeouts and retries) are the
+  # only tests that check the fake CLI's claims against the AWS CLI actually
+  # installed here. They add a minute or two and need nothing but loopback; the
+  # fast real-CLI suites already run on every `npm test`. Respects an explicit
+  # AWS_MCP_REAL_CLI_TESTS=0 for a box with no AWS CLI v2, where every such suite
+  # skips itself anyway.
+  export AWS_MCP_REAL_CLI_TESTS="${AWS_MCP_REAL_CLI_TESTS:-1}"
+  npm test || fail "Tests failed"
+  info "All tests passed"
+
+  # MCP compliance, graded with @yawlabs/mcp-compliance (pinned in
+  # devDependencies; see scripts/check-compliance.mjs), against the launcher under
+  # AWS_MCP_RUNTIME=node and again under oam. A required-test failure stops the
+  # release. A leg that could not run (package not installed, no oam on PATH)
+  # exits 2 and is reported as a WARNING here -- never as a green step -- and
+  # AWS_MCP_SKIP_COMPLIANCE=1 is the deliberate, loudly-reported way past it.
+  if [ "${AWS_MCP_SKIP_COMPLIANCE:-}" = "1" ]; then
+    warn "AWS_MCP_SKIP_COMPLIANCE=1 -- MCP compliance NOT checked for this release"
+  else
+    # `|| status=$?`, not set +e: a bare failing command would still fire the ERR trap.
+    COMPLIANCE_STATUS=0
+    node scripts/check-compliance.mjs || COMPLIANCE_STATUS=$?
+    case "$COMPLIANCE_STATUS" in
+      0) info "MCP compliance passed (node and oam)" ;;
+      2) warn "MCP compliance only partly checked -- see the WARNING above" ;;
+      *) fail "MCP compliance failed -- see above. Set AWS_MCP_SKIP_COMPLIANCE=1 to release without it deliberately." ;;
+    esac
+  fi
+fi # ALREADY_ON_NPM
 
 step 3 "Bump version to $VERSION"
 # Re-read from disk -- the version in $CURRENT_VERSION was captured at script
@@ -432,7 +506,9 @@ fi
 if [ -f server.json ]; then
   CURRENT_SERVER_VERSION=$(jq -r '.version' server.json 2>/dev/null || echo "")
   if [ "$CURRENT_SERVER_VERSION" != "$VERSION" ]; then
-    jq --arg v "$VERSION" '.version = $v | .packages[0].version = $v' server.json > server.tmp
+    # tr -d: the Windows jq writes CRLF, which would rewrite every line of an
+    # LF file.
+    jq --arg v "$VERSION" '.version = $v | .packages[0].version = $v' server.json | tr -d '\r' > server.tmp
     mv server.tmp server.json
     info "server.json synced to $VERSION"
   fi
@@ -464,6 +540,14 @@ else
   git tag -a "v${VERSION}" -m "v${VERSION}"
   info "Tag v${VERSION} created"
 fi
+# A tag left by an earlier run (or made by hand) must tag THIS commit: pushed
+# and published as-is, it would give the GitHub release a commit npm does not
+# carry. Both re-read now; nothing is cached from earlier.
+TAG_COMMIT=$(git rev-parse "v${VERSION}^{commit}")
+HEAD_COMMIT=$(git rev-parse HEAD)
+if [ "$TAG_COMMIT" != "$HEAD_COMMIT" ]; then
+  fail "Tag v${VERSION} points at ${TAG_COMMIT}, but HEAD is ${HEAD_COMMIT} -- delete or move the tag deliberately, then re-run."
+fi
 
 # --follow-tags pushes only annotated tags reachable from the pushed
 # commits, not every local tag. Avoids accidentally publishing dangling
@@ -484,7 +568,15 @@ if [ -n "$ORIGIN_TAG_SHA" ]; then
 fi
 
 git push origin main --follow-tags
-info "Pushed to origin"
+# --follow-tags skips a lightweight tag without a word, so confirm origin now
+# carries the tag -- the same object as the local one -- before npm publishes.
+ORIGIN_TAG_SHA=$(git ls-remote --tags origin "refs/tags/v${VERSION}" | awk '{print $1}')
+if [ -z "$ORIGIN_TAG_SHA" ]; then
+  fail "Pushed main, but origin has no tag v${VERSION} (--follow-tags does not send a lightweight tag). Push it: git push origin v${VERSION}"
+elif [ "$ORIGIN_TAG_SHA" != "$(git rev-parse "v${VERSION}")" ]; then
+  fail "origin's tag v${VERSION} is ${ORIGIN_TAG_SHA}, not the local $(git rev-parse "v${VERSION}") -- resolve the drift before re-running"
+fi
+info "Pushed to origin (tag v${VERSION} confirmed on origin)"
 
 step 5 "Publish to npm"
 # The workstation is the publisher (release.yml was removed at v1.3.2; there
@@ -558,16 +650,14 @@ step 6 "Create GitHub release"
 if gh release view "v${VERSION}" >/dev/null 2>&1; then
   info "GitHub release v${VERSION} already exists — skipping"
 else
-  PREV_TAG=$(git tag --sort=-v:refname | grep -A1 "^v${VERSION}$" | tail -1)
   # --notes-file, never --notes: the notes come from a CHANGELOG entry, and this
   # release's was long enough that passing it through argv died with "Argument
   # list too long" (exit 126) AFTER npm had published -- so the release had to be
   # finished by hand. A file has no such limit on any platform. (Windows caps a
   # command line at 32,767 characters, which one thorough entry can reach.)
   NOTES_FILE=$(mktemp)
-  # shellcheck disable=SC2064  # expand NOTES_FILE now, not at trap time
-  trap "rm -f '$NOTES_FILE'" EXIT
-  release_notes "$PREV_TAG" > "$NOTES_FILE"
+  CLEANUP_PATHS+=("$NOTES_FILE")
+  release_notes > "$NOTES_FILE"
 
   gh release create "v${VERSION}" \
     --title "v${VERSION}" \
@@ -928,6 +1018,7 @@ step 8 "Smoke test published package"
 # entry and tries to resolve the local (unbuilt) path instead of installing
 # the published tarball.
 SMOKE_DIR=$(mktemp -d)
+CLEANUP_PATHS+=("$SMOKE_DIR")
 (
   cd "$SMOKE_DIR"
   # Registry propagation can lag well past a minute after publish succeeds,
@@ -936,25 +1027,38 @@ SMOKE_DIR=$(mktemp -d)
   # was still ETARGET'ing on a stale mirror. Retry the actual smoke (the npx
   # invocation itself) with a budget generous enough to outlast realistic
   # propagation: 60 attempts 10s apart, so 10min of sleeps plus each npx run.
-  # Typical case completes in <30s.
+  # Typical case completes in <30s. ONLY the not-there-yet shape is retried
+  # (ETARGET / E404 / "No matching version"): a crash of the binary itself or
+  # any other npm error fails on the first attempt, with npx's stderr shown.
   ATTEMPTS=60
   SLEEP_SECONDS=10
   OUTPUT=""
+  SMOKE_ERR="$SMOKE_DIR/npx-stderr.log"
   STARTED_AT=$(date +%s)
   for i in $(seq 1 $ATTEMPTS); do
-    if OUTPUT=$(npx -y "@yawlabs/aws-mcp@${VERSION}" --version 2>/dev/null); then
+    if OUTPUT=$(npx -y "@yawlabs/aws-mcp@${VERSION}" --version 2>"$SMOKE_ERR"); then
       echo "  npx output: $OUTPUT (after $(( $(date +%s) - STARTED_AT ))s)"
       break
     fi
-    echo "  Waiting for @yawlabs/aws-mcp@${VERSION} to be installable via npx (attempt $i/$ATTEMPTS, ${SLEEP_SECONDS}s)..."
-    sleep $SLEEP_SECONDS
+    OUTPUT=""
+    if ! grep -qiE 'ETARGET|E404|notarget|No matching version|404 Not Found' "$SMOKE_ERR"; then
+      echo "  npx failed with an error waiting will not cure. Its stderr:" >&2
+      sed 's/^/    /' "$SMOKE_ERR" >&2
+      exit 1
+    fi
+    if [ "$i" -lt "$ATTEMPTS" ]; then
+      echo "  Waiting for @yawlabs/aws-mcp@${VERSION} to be installable via npx (attempt $i/$ATTEMPTS, ${SLEEP_SECONDS}s)..."
+      sleep $SLEEP_SECONDS
+    fi
   done
   if [ "$OUTPUT" != "$VERSION" ]; then
-    echo "  Expected $VERSION, got '$OUTPUT' after $ATTEMPTS attempts ($(( $(date +%s) - STARTED_AT ))s)" >&2
+    echo "  Expected $VERSION, got '$OUTPUT' after $i attempt(s) ($(( $(date +%s) - STARTED_AT ))s). Last npx stderr:" >&2
+    sed 's/^/    /' "$SMOKE_ERR" >&2
     exit 1
   fi
 ) || fail "Smoke test failed -- @yawlabs/aws-mcp@${VERSION} did not respond to --version with the expected value"
 rm -rf "$SMOKE_DIR"
+SMOKE_PASSED=true
 info "Smoke test passed"
 
 step 9 "Verify"
@@ -962,13 +1066,20 @@ step 9 "Verify"
 # than read once after 3s: the @yawlabs/fetch-mcp 0.8.2 release (2026-09-29)
 # spent 295 s of its 300 s gate waiting for npm to serve its new version, and
 # the npm gate before the MCP Registry step only warns when it runs out.
+#
+# Step 8 just installed this exact version from npm, so after a passing smoke
+# test one read is enough: polling for something already proven only spends
+# up to ten minutes.
 NPM_VERSION=""
-for i in $(seq 1 120); do
+if [ "${SMOKE_PASSED:-}" = "true" ]; then NPM_POLLS=1; else NPM_POLLS=120; fi
+for i in $(seq 1 "$NPM_POLLS"); do
   if npm_version_live; then NPM_VERSION="$VERSION"; break; fi
-  if [ "$i" -lt 120 ]; then sleep 5; fi
+  if [ "$i" -lt "$NPM_POLLS" ]; then sleep 5; fi
 done
 if [ "$NPM_VERSION" = "$VERSION" ]; then
   info "npm: @yawlabs/aws-mcp@${NPM_VERSION}"
+elif [ "${SMOKE_PASSED:-}" = "true" ]; then
+  info "npm: @yawlabs/aws-mcp@${VERSION} (installed by the step 8 smoke test; the per-version read lags)"
 else
   warn "npm shows ${NPM_VERSION:-nothing} (expected $VERSION — may still be propagating)"
 fi
@@ -987,7 +1098,11 @@ else
 fi
 
 echo ""
-echo -e "${GREEN}  v${VERSION} released successfully!${NC}"
+if [ "$RELEASE_WARNINGS" -gt 0 ]; then
+  echo -e "${YELLOW}  v${VERSION} released with ${RELEASE_WARNINGS} warning(s) -- review the ! lines above${NC}"
+else
+  echo -e "${GREEN}  v${VERSION} released successfully!${NC}"
+fi
 echo ""
 echo -e "  npm: https://www.npmjs.com/package/@yawlabs/aws-mcp"
 echo -e "  git: https://github.com/YawLabs/aws-mcp/releases/tag/v${VERSION}"

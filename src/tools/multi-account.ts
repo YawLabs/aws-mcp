@@ -1,6 +1,13 @@
 import { z } from "zod";
-import { runAwsCall, truncateForErrorMsg } from "../aws-cli.js";
-import { getProfile, getRegion, invalidRegionMessage, isValidProfileName, isValidRegionName } from "../session.js";
+import { runAwsCall, truncateForErrorMsg, validateNames } from "../aws-cli.js";
+import {
+  getProfile,
+  getRegion,
+  invalidProfileMessage,
+  invalidRegionMessage,
+  isValidProfileName,
+  isValidRegionName,
+} from "../session.js";
 import { type AssumedRoleCredentials, assumeRoleCredentials, DEFAULT_ASSUME_TIMEOUT_MS } from "./assume.js";
 import { type CappableResult, capAggregateResults, runWithConcurrency } from "./multi-region.js";
 import type { Tool, ToolContext, ToolResult } from "./tool.js";
@@ -72,8 +79,10 @@ const ACCOUNT_ID_RE = /^[0-9]{12}$/;
 // /engineering/ has ARN .../role/engineering/Auditor, so the slashes have to
 // survive. The value lands inside --cli-input-json (never argv), so this is
 // about building an ARN AWS will accept rather than argv safety. 512 is IAM's
-// combined path+name limit.
-const ROLE_NAME_RE = /^[\w+=,.@-]+(?:\/[\w+=,.@-]+)*$/;
+// combined path+name limit; the final segment -- the role name proper -- is
+// capped at IAM's own 64, so an over-long name fails here once instead of as N
+// identical ValidationError assumes.
+const ROLE_NAME_RE = /^(?:[\w+=,.@-]+\/)*[\w+=,.@-]{1,64}$/;
 const MAX_ROLE_NAME_LENGTH = 512;
 
 // Shows up in CloudTrail in every target account, so it should say what did the
@@ -374,7 +383,7 @@ export const multiAccountTools: readonly Tool[] = [
       if (roleName.length > MAX_ROLE_NAME_LENGTH || !ROLE_NAME_RE.test(roleName)) {
         return {
           ok: false,
-          error: `Invalid roleName '${roleName}'. Must be 1-${MAX_ROLE_NAME_LENGTH} chars from [A-Za-z0-9_+=,.@-], optionally with '/'-separated IAM path segments (e.g. 'ReadOnlyAuditor' or 'engineering/Auditor').`,
+          error: `Invalid roleName '${roleName}'. Must be 1-${MAX_ROLE_NAME_LENGTH} chars from [A-Za-z0-9_+=,.@-], optionally with '/'-separated IAM path segments (e.g. 'ReadOnlyAuditor' or 'engineering/Auditor'); the role name after the last '/' is at most 64 chars.`,
         };
       }
 
@@ -389,13 +398,30 @@ export const multiAccountTools: readonly Tool[] = [
       // Validated here so the error names the argument the caller passed rather
       // than surfacing runAwsCall's generic "check the 'profile' arg or
       // AWS_PROFILE env var" once per account, N times over. Same reasoning as
-      // the sourceProfile check in aws_assume_role.
-      const sourceProfile = i.profile || getProfile();
+      // the sourceProfile check in aws_assume_role. Resolved with `??`, exactly
+      // as runAwsCall resolves it (and as aws_multi_region does), so this
+      // accepts and refuses the same values the per-account assume would.
+      const sourceProfile = i.profile ?? getProfile();
       if (!isValidProfileName(sourceProfile)) {
         return {
           ok: false,
-          error: `Invalid profile name '${sourceProfile}'. Must be 1-128 chars from [A-Za-z0-9_+=,.@:-]; the first char must be a letter, digit, or one of _+,.@: (not '-' or '='). Check the 'profile' arg or AWS_PROFILE env var.`,
+          error: invalidProfileMessage(sourceProfile, "Check the 'profile' arg or AWS_PROFILE env var."),
         };
+      }
+
+      // service/operation are one value for the whole batch, and runAwsCall
+      // would reject a malformed one only AFTER each account's sts:AssumeRole
+      // had already run -- N real AssumeRoles (N CloudTrail entries, N minted
+      // sessions) to report N identical bad_input entries. Checked once, here,
+      // with the same tokenizer and validator runAwsCall uses.
+      // Only for the string shapes the schema guarantees; a direct caller that
+      // omits them falls through to the per-task try/catch, as before.
+      const nameError =
+        typeof i.service === "string" && typeof i.operation === "string"
+          ? validateNames(i.service, i.operation.trim().split(/\s+/).filter(Boolean))
+          : null;
+      if (nameError) {
+        return { ok: false, error: nameError, errorKind: "bad_input" };
       }
 
       // Region is checked once up front instead of per account: unlike an
@@ -429,6 +455,36 @@ export const multiAccountTools: readonly Tool[] = [
       // was never started gets this entry; one already started has the signal
       // passed to both its assume and its operation call, so a cancel kills
       // whichever half is in flight (errorKind "cancelled").
+      // The first assume runs ALONE; every other account waits for it to settle
+      // before starting its own. Each assume is a separate `aws sts assume-role
+      // --profile <source>` process, and when the source profile is SSO-backed
+      // or itself a chained role, each one resolves it independently -- so N
+      // cold starts in parallel means N concurrent refreshes of the same
+      // SSO/role cache file, racing each other's writes. Letting one go first
+      // warms that cache; the rest then read it. Only the warm-up is
+      // serialized: once it settles (ok or not -- a failed assume for one
+      // account still resolved the source identity), the batch fans out at full
+      // concurrency. Resolving the source credentials once and handing them to
+      // every child would remove even that, but the only CLI path to them is
+      // `configure export-credentials`, which validateNames deliberately
+      // refuses.
+      let warmup: Promise<void> | null = null;
+      const assumeGated = async (opts: Parameters<typeof assumeRoleCredentials>[0]) => {
+        if (warmup === null) {
+          let release!: () => void;
+          warmup = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          try {
+            return await assumeRoleCredentials(opts);
+          } finally {
+            release();
+          }
+        }
+        await warmup;
+        return assumeRoleCredentials(opts);
+      };
+
       const cancelledEntry = (accountId: string): AccountResult => ({
         accountId,
         ok: false,
@@ -449,7 +505,7 @@ export const multiAccountTools: readonly Tool[] = [
           }
           const roleArn = `arn:${partition}:iam::${accountId}:role/${roleName}`;
 
-          const assumed = await assumeRoleCredentials({
+          const assumed = await assumeGated({
             roleArn,
             sessionName,
             sourceProfile,

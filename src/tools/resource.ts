@@ -10,7 +10,7 @@ import {
 import { parseAwsError } from "../errors.js";
 import { getProfile } from "../session.js";
 import { extractNextToken } from "./paginate.js";
-import type { Tool, ToolContext, ToolResult } from "./tool.js";
+import { failureToolResult, rawBodyOf, type Tool, type ToolContext, type ToolResult } from "./tool.js";
 
 /**
  * AWS Cloud Control API (CCAPI) gives us a single typed CRUD surface over any
@@ -192,8 +192,25 @@ interface ProgressFields {
 }
 
 /**
+ * RetryAfter as an epoch-millisecond target, or null. The CLI renders the
+ * timestamp per `cli_timestamp_format`: an ISO 8601 string by default, but a
+ * NUMBER of epoch seconds under `cli_timestamp_format = wire`. Honoring only the
+ * string form silently dropped the hint for anyone on the wire format.
+ */
+export function retryAfterTargetMs(raw: unknown): number | null {
+  if (typeof raw === "number") return Number.isFinite(raw) ? raw * 1000 : null;
+  if (typeof raw === "string" && raw.length > 0) {
+    const t = Date.parse(raw);
+    return Number.isNaN(t) ? null : t;
+  }
+  return null;
+}
+
+/**
  * Pull the fields callers actually want off a raw ProgressEvent. Returns null
- * for anything missing or non-string so the response shape is predictable.
+ * for anything missing or non-string so the response shape is predictable --
+ * except RetryAfter, which is also accepted as a number of epoch seconds (see
+ * retryAfterTargetMs) and normalized to an ISO 8601 string.
  */
 export function extractProgressFields(progressEvent: unknown): ProgressFields {
   const pe = progressEvent && typeof progressEvent === "object" ? (progressEvent as Record<string, unknown>) : {};
@@ -207,20 +224,16 @@ export function extractProgressFields(progressEvent: unknown): ProgressFields {
     identifier: str("Identifier"),
     errorCode: str("ErrorCode"),
     statusMessage: str("StatusMessage"),
-    retryAfter: str("RetryAfter"),
+    retryAfter: retryAfterString(pe.RetryAfter),
   };
 }
 
-/**
- * Pick the diagnostic body off a failed CLI call. Truthiness, not `??`: an
- * EMPTY-STRING stderr is "no stderr", and `??` would hand back that empty
- * string and drop a stdout body that does carry the diagnostic. Some `aws`
- * invocations route their message to stdout on a nonzero exit (a wrapper
- * swallowing stderr, stderr closed). Same rule aws_call documents at
- * call.ts:80.
- */
-function rawBodyOf(result: AwsCallFailure): string | undefined {
-  return result.rawStderr ? result.rawStderr : result.rawStdout;
+function retryAfterString(raw: unknown): string | null {
+  if (typeof raw === "string") return raw.length > 0 ? raw : null;
+  const target = retryAfterTargetMs(raw);
+  if (target === null) return null;
+  const d = new Date(target);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
 /**
@@ -233,6 +246,7 @@ async function ccapiCall(
   operation: string,
   extraFlags: string[],
   i: { profile?: string; region?: string; timeoutMs?: number },
+  ctx?: ToolContext,
 ): Promise<AwsCallResult> {
   return runAwsCall({
     service: "cloudcontrol",
@@ -242,18 +256,19 @@ async function ccapiCall(
     timeoutMs: i.timeoutMs,
     outputFormat: "json",
     extraFlags,
+    // Forward the client's cancellation so a hung-up caller kills the child
+    // instead of leaving it to run out its timeoutMs.
+    signal: ctx?.signal,
   });
 }
 
-/** The one failure shape for a failed `ccapiCall`. Typed on the failure arm, so callers must narrow first. */
+/**
+ * The one failure shape for a failed `ccapiCall`: tool.ts failureToolResult
+ * with no hint (rawBody via the shared rawBodyOf). Typed on the failure arm, so
+ * callers must narrow first.
+ */
 function ccapiFailure(result: AwsCallFailure): ToolResult {
-  return {
-    ok: false,
-    error: result.error,
-    errorKind: result.kind,
-    suggestion: result.suggestion,
-    rawBody: rawBodyOf(result),
-  };
+  return failureToolResult(result);
 }
 
 /**
@@ -269,7 +284,10 @@ function validateCommonFields(i: { typeName: string; identifier?: string; client
     const idErr = validateIdentifier(i.identifier);
     if (idErr) return idErr;
   }
-  if (i.clientToken !== undefined) {
+  // Truthiness, matching the forwarding side: create / update / delete send
+  // --client-token only when it is non-empty, so an EMPTY clientToken means
+  // "none" and must not fail the length check.
+  if (i.clientToken) {
     const ctErr = validateOpaqueToken(i.clientToken, "clientToken");
     if (ctErr) return ctErr;
   }
@@ -532,6 +550,9 @@ export async function pollUntilTerminal(
       timeoutMs: opts.timeoutMs,
       outputFormat: "json",
       extraFlags: ["--request-token", opts.requestToken],
+      // A poll already in flight when the client cancels is killed too, not
+      // just the sleeps between polls.
+      signal: opts.ctx?.signal,
     });
     if (!result.ok) {
       // A throttled / timed-out / hiccuped poll says nothing about the
@@ -598,14 +619,10 @@ export async function pollUntilTerminal(
       };
     }
     let waitMs = opts.pollIntervalMs;
-    const retryAfterRaw =
-      lastEvent && typeof lastEvent.RetryAfter === "string" ? (lastEvent.RetryAfter as string) : null;
-    if (retryAfterRaw) {
-      const target = Date.parse(retryAfterRaw);
-      if (!Number.isNaN(target)) {
-        const ra = target - Date.now();
-        if (ra > 0) waitMs = ra;
-      }
+    const target = retryAfterTargetMs(lastEvent?.RetryAfter);
+    if (target !== null) {
+      const ra = target - Date.now();
+      if (ra > 0) waitMs = ra;
     }
     waitMs = Math.min(waitMs, opts.maxWaitMs - elapsed);
     // Hand the signal to the sleep so a cancellation arriving mid-wait wakes
@@ -733,7 +750,12 @@ async function buildMutationResponse(
       const recoveryError = `Polling stopped after ${polled.attempts} attempt(s)${retried} while awaiting completion (${progressBits}). The mutation was already accepted and may still complete server-side -- call aws_resource_status with requestToken='${fields.requestToken}' to check how it ended. Underlying error: ${pollError}`;
       return { ok: false, error: recoveryError, errorKind: polled.kind, rawBody: polled.rawBody };
     }
+    // `command` / `commandArgv` stay the last poll (what produced this
+    // progressEvent); the mutation's OWN invocation rides beside them so an
+    // awaited create / update / delete no longer loses it.
     return progressResponse(polled.command, polled.commandArgv, polled.progressEvent, {
+      mutationCommand: initial.command,
+      mutationCommandArgv: initial.commandArgv,
       awaited: { attempts: polled.attempts, elapsedMs: polled.elapsedMs },
     });
   }
@@ -752,6 +774,18 @@ async function buildMutationResponse(
       : undefined;
 
   return progressResponse(initial.command, initial.commandArgv, progressEvent, awaitSkipped);
+}
+
+const LIST_MAX_RESULTS = 100;
+
+/**
+ * Page size for aws_resource_list, clamped like aws_paginate's clampMaxItems:
+ * the Zod schema bounds the public surface, but a direct handler caller (or a
+ * non-integer that slipped through) must still land in 1..100.
+ */
+function clampMaxResults(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return LIST_MAX_RESULTS;
+  return Math.min(Math.max(1, Math.trunc(raw)), LIST_MAX_RESULTS);
 }
 
 const baseFields = {
@@ -832,7 +866,7 @@ export const resourceTools: readonly Tool[] = [
         .describe("Primary identifier for the resource (function name, bucket name, ARN, or composite id)."),
       ...baseFields,
     }),
-    handler: async (input: unknown): Promise<ToolResult> => {
+    handler: async (input: unknown, ctx?: ToolContext): Promise<ToolResult> => {
       const i = input as {
         typeName: string;
         identifier: string;
@@ -843,7 +877,7 @@ export const resourceTools: readonly Tool[] = [
       const vErr = validateCommonFields(i);
       if (vErr) return { ok: false, error: vErr };
 
-      const result = await ccapiCall("get-resource", ["--type-name", i.typeName, "--identifier", i.identifier], i);
+      const result = await ccapiCall("get-resource", ["--type-name", i.typeName, "--identifier", i.identifier], i, ctx);
       if (!result.ok) return ccapiFailure(result);
 
       const raw = result.data as { TypeName?: string; ResourceDescription?: unknown } | null;
@@ -854,7 +888,9 @@ export const resourceTools: readonly Tool[] = [
           command: result.command,
           commandArgv: result.commandArgv,
           typeName: raw?.TypeName ?? i.typeName,
-          identifier: parsed.Identifier,
+          // Fall back to the requested identifier when the response omits one,
+          // the same as aws_resource_diff.
+          identifier: parsed.Identifier ?? i.identifier,
           properties: parsed.Properties,
           ...(parsed.propertiesRaw ? { propertiesRaw: parsed.propertiesRaw } : {}),
         },
@@ -888,7 +924,7 @@ export const resourceTools: readonly Tool[] = [
         ),
       ...baseFields,
     }),
-    handler: async (input: unknown): Promise<ToolResult> => {
+    handler: async (input: unknown, ctx?: ToolContext): Promise<ToolResult> => {
       const i = input as {
         typeName: string;
         resourceModel?: Record<string, unknown>;
@@ -902,17 +938,20 @@ export const resourceTools: readonly Tool[] = [
       // validation and the forwarding side. Validating on `!== undefined` but
       // forwarding on truthiness rejected a model that echoed an empty cursor
       // for page 1 with a length error that never said to omit the field.
-      const cursorErr = i.nextToken ? validateCursorToken(i.nextToken, "nextToken") : null;
+      // Whitespace-only counts as empty too, matching aws_paginate's
+      // startingToken handling.
+      const cursor = typeof i.nextToken === "string" && i.nextToken.trim() !== "" ? i.nextToken : undefined;
+      const cursorErr = cursor !== undefined ? validateCursorToken(cursor, "nextToken") : null;
       const vErr = validateCommonFields(i) ?? cursorErr;
       if (vErr) return { ok: false, error: vErr };
 
-      const extraFlags: string[] = ["--type-name", i.typeName, "--max-results", String(i.maxResults ?? 100)];
-      if (i.nextToken) extraFlags.push("--next-token", i.nextToken);
+      const extraFlags: string[] = ["--type-name", i.typeName, "--max-results", String(clampMaxResults(i.maxResults))];
+      if (cursor !== undefined) extraFlags.push("--next-token", cursor);
       if (i.resourceModel && Object.keys(i.resourceModel).length > 0) {
         extraFlags.push("--resource-model", JSON.stringify(i.resourceModel));
       }
 
-      const result = await ccapiCall("list-resources", extraFlags, i);
+      const result = await ccapiCall("list-resources", extraFlags, i, ctx);
       if (!result.ok) return ccapiFailure(result);
 
       const raw = result.data as { ResourceDescriptions?: unknown[]; NextToken?: string } | null;
@@ -988,7 +1027,7 @@ export const resourceTools: readonly Tool[] = [
       const extraFlags: string[] = ["--type-name", i.typeName, "--desired-state", JSON.stringify(i.desiredState)];
       if (i.clientToken) extraFlags.push("--client-token", i.clientToken);
 
-      const result = await ccapiCall("create-resource", extraFlags, i);
+      const result = await ccapiCall("create-resource", extraFlags, i, ctx);
       if (!result.ok) return ccapiFailure(result);
 
       return buildMutationResponse(
@@ -1067,7 +1106,7 @@ export const resourceTools: readonly Tool[] = [
       ];
       if (i.clientToken) extraFlags.push("--client-token", i.clientToken);
 
-      const result = await ccapiCall("update-resource", extraFlags, i);
+      const result = await ccapiCall("update-resource", extraFlags, i, ctx);
       if (!result.ok) return ccapiFailure(result);
 
       return buildMutationResponse(
@@ -1115,7 +1154,7 @@ export const resourceTools: readonly Tool[] = [
       const extraFlags: string[] = ["--type-name", i.typeName, "--identifier", i.identifier];
       if (i.clientToken) extraFlags.push("--client-token", i.clientToken);
 
-      const result = await ccapiCall("delete-resource", extraFlags, i);
+      const result = await ccapiCall("delete-resource", extraFlags, i, ctx);
       if (!result.ok) return ccapiFailure(result);
 
       return buildMutationResponse(
@@ -1141,12 +1180,12 @@ export const resourceTools: readonly Tool[] = [
       requestToken: z.string().min(1).describe("RequestToken from a previous create/update/delete call."),
       ...baseFields,
     }),
-    handler: async (input: unknown): Promise<ToolResult> => {
+    handler: async (input: unknown, ctx?: ToolContext): Promise<ToolResult> => {
       const i = input as { requestToken: string; profile?: string; region?: string; timeoutMs?: number };
       const rtErr = validateOpaqueToken(i.requestToken, "requestToken");
       if (rtErr) return { ok: false, error: rtErr };
 
-      const result = await ccapiCall("get-resource-request-status", ["--request-token", i.requestToken], i);
+      const result = await ccapiCall("get-resource-request-status", ["--request-token", i.requestToken], i, ctx);
       if (!result.ok) return ccapiFailure(result);
 
       return progressResponse(result.command, result.commandArgv, unwrapProgressEvent(result.data));
@@ -1191,7 +1230,7 @@ export const resourceTools: readonly Tool[] = [
         ),
       ...baseFields,
     }),
-    handler: async (input: unknown): Promise<ToolResult> => {
+    handler: async (input: unknown, ctx?: ToolContext): Promise<ToolResult> => {
       const i = input as {
         typeName: string;
         identifier: string;
@@ -1203,7 +1242,12 @@ export const resourceTools: readonly Tool[] = [
       const vErr = validateCommonFields(i);
       if (vErr) return { ok: false, error: vErr };
 
-      const getResult = await ccapiCall("get-resource", ["--type-name", i.typeName, "--identifier", i.identifier], i);
+      const getResult = await ccapiCall(
+        "get-resource",
+        ["--type-name", i.typeName, "--identifier", i.identifier],
+        i,
+        ctx,
+      );
       if (!getResult.ok) return ccapiFailure(getResult);
 
       const raw = getResult.data as { ResourceDescription?: unknown } | null;
@@ -1376,6 +1420,10 @@ function _applyJsonPatchInPlace(doc: unknown, ops: readonly JsonPatchOp[]): unkn
     // splice or assign? what fills the gap?); `replace` and `remove` still
     // require an existing target so a typo can't silently create state.
     let parent: unknown = root;
+    // Set once `add` materializes a missing segment; every later segment is
+    // then materialized too (a fresh `{}` has no keys), so this also means
+    // "the op's immediate parent did not exist".
+    let materialized = false;
     for (let t = 0; t < parentTokens.length; t++) {
       const segment = parentTokens[t];
       if (Array.isArray(parent)) {
@@ -1399,6 +1447,7 @@ function _applyJsonPatchInPlace(doc: unknown, ops: readonly JsonPatchOp[]): unkn
           if (op.op === "add") {
             parent[segment] = {};
             parent = parent[segment];
+            materialized = true;
             // Descend into the freshly-created container and skip the shared
             // `parent = parent[segment]` below -- we already advanced parent
             // here, so re-running it would be a redundant (harmless) re-read.
@@ -1410,6 +1459,17 @@ function _applyJsonPatchInPlace(doc: unknown, ops: readonly JsonPatchOp[]): unkn
       } else {
         throw new Error(`Path '${op.path}' traverses a non-container value at index ${i}.`);
       }
+    }
+
+    // A materialized parent is always an OBJECT, but a last token of `-` or an
+    // array index says the caller meant an ARRAY: `add /Tags/-` on a resource
+    // with no Tags previewed {Tags: {"-": v}}, a shape the real update would
+    // never produce. Refuse rather than guess the container type.
+    if (materialized && (lastToken === "-" || parseArrayIndex(lastToken) !== null)) {
+      const parentPointer = op.path.slice(0, op.path.lastIndexOf("/"));
+      throw new Error(
+        `Path '${op.path}' addresses an array element ('${lastToken}') under '${parentPointer}', which does not exist (at op index ${i}). The preview cannot tell whether an array or an object belongs there -- add '${parentPointer}' with an array value (e.g. [element]) instead.`,
+      );
     }
 
     if (Array.isArray(parent)) {
@@ -1485,9 +1545,12 @@ export interface PatchChange {
  * `resolvePointer(finalAfter, op.path)` would report the final value for
  * every op and bury the intermediate steps.
  *
- * `before` is still resolved against the original pre-patch document --
- * that's what the user asked to mutate, and reporting "before relative to
- * the prior op" would conflate change-tracking with replay-tracking.
+ * `before` is resolved the same way: against the working copy just BEFORE
+ * this op applies. Reading it from the original document was wrong whenever an
+ * earlier op shifted array indexes -- two `remove /Tags/0` on [a, b, c]
+ * reported before:a twice (the second removes b), and `add /Tags/0` then
+ * `replace /Tags/1` reported the replace's before as b (it replaces a). Only
+ * if replay fails does `before` fall back to the original document.
  */
 export function summarizePatch(ops: readonly SimulatedJsonPatchOp[], before: unknown, after: unknown): PatchChange[] {
   // Replay ops one at a time against a working copy so we can snapshot the
@@ -1517,7 +1580,7 @@ export function summarizePatch(ops: readonly SimulatedJsonPatchOp[], before: unk
     // here -- no unimplemented-op branch is needed. The runtime throw in
     // _applyJsonPatchInPlace remains the defense for any caller that widens to
     // JsonPatchOp.
-    let beforeAt = resolvePointer(before, op.path);
+    let beforeAt = resolvePointer(replayOk ? working : before, op.path);
     // Whether this op lands in an ARRAY, judged on the document the op will
     // actually apply to (the working copy, before it applies) -- an earlier op
     // may have created or replaced the container.

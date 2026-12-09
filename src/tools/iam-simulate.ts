@@ -138,6 +138,10 @@ const KNOWN_DECISIONS: ReadonlySet<string> = new Set(["allowed", "explicitDeny",
 // finds too large comes back as IAM's own error.
 const MAX_RESOURCES = 50;
 const MAX_RESOURCE_CHARS = 2048;
+// The other half of that 2,500-row bound.
+const MAX_ACTIONS = 50;
+// IAM's PolicySourceArn is an arnType: 20-2048 chars.
+const MAX_PRINCIPAL_ARN_CHARS = 2048;
 
 interface SimulationResult {
   action: string;
@@ -357,13 +361,14 @@ export const iamSimulateTools: readonly Tool[] = [
       principalArn: z
         .string()
         .min(1)
+        .max(MAX_PRINCIPAL_ARN_CHARS)
         .describe(
           "ARN of the principal whose policies you want to evaluate, e.g. 'arn:aws:iam::123456789012:user/jeff' or 'arn:aws:iam::123456789012:role/my-role'. Must be the IAM user, group or role ARN -- not the STS session ARN aws_whoami reports for SSO / assumed-role sessions ('arn:aws:sts::<account>:assumed-role/<role>/<session>'); get the role's ARN with aws_call iam get-role.",
         ),
       actions: z
         .array(z.string().min(1))
         .min(1)
-        .max(50)
+        .max(MAX_ACTIONS)
         .describe(
           "IAM action names to test, e.g. ['lambda:CreateFunction', 's3:GetObject']. 1-50 entries. Wildcards (e.g. 's3:*', 's3:Get?bject') are accepted.",
         ),
@@ -418,17 +423,33 @@ export const iamSimulateTools: readonly Tool[] = [
       // the role ARN: the session ARN drops the role's path, and SSO roles live
       // under aws-reserved/sso.amazonaws.com/. Handler validation, so no
       // errorKind and no spawn.
+      // Length first, so the messages below can quote the value without
+      // echoing an unbounded string back.
+      if (i.principalArn.length > MAX_PRINCIPAL_ARN_CHARS) {
+        return {
+          ok: false,
+          error: `Invalid principalArn '${i.principalArn.slice(0, 60)}...'. Must be at most ${MAX_PRINCIPAL_ARN_CHARS} chars.`,
+        };
+      }
       const assumedRole = STS_ASSUMED_ROLE_RE.exec(i.principalArn);
       if (assumedRole) {
         return {
           ok: false,
-          error: `principalArn '${i.principalArn}' is an STS assumed-role session ARN; the simulator needs the IAM role behind it. Look it up with aws_call {service: 'iam', operation: 'get-role', params: {RoleName: '${assumedRole[1]}'}} and pass Role.Arn. Don't rebuild it by hand: the session ARN drops the role's path (SSO roles live under aws-reserved/sso.amazonaws.com/).`,
+          error: `principalArn '${i.principalArn.slice(0, 200)}' is an STS assumed-role session ARN; the simulator needs the IAM role behind it. Look it up with aws_call {service: 'iam', operation: 'get-role', params: {RoleName: '${assumedRole[1]}'}} and pass Role.Arn. Don't rebuild it by hand: the session ARN drops the role's path (SSO roles live under aws-reserved/sso.amazonaws.com/).`,
         };
       }
       if (!ARN_RE.test(i.principalArn)) {
         return {
           ok: false,
-          error: `Invalid principalArn '${i.principalArn}'. Expected ARN shape 'arn:<partition>:<service>:<region>:<account>:<resource>', e.g. 'arn:aws:iam::123456789012:user/jeff'.`,
+          error: `Invalid principalArn '${i.principalArn.slice(0, 60)}'. Expected ARN shape 'arn:<partition>:<service>:<region>:<account>:<resource>', e.g. 'arn:aws:iam::123456789012:user/jeff'.`,
+        };
+      }
+      // Re-checked here for direct handler callers, matching the resources cap
+      // below: the schema's .max() only runs at the MCP boundary.
+      if (i.actions.length > MAX_ACTIONS) {
+        return {
+          ok: false,
+          error: `Too many actions: ${i.actions.length} requested, max ${MAX_ACTIONS}. The simulator evaluates every action against every resource; split the batch across calls.`,
         };
       }
       for (const a of i.actions) {
@@ -517,7 +538,11 @@ export const iamSimulateTools: readonly Tool[] = [
       // a resumed page that is itself truncated does say so. [verified against
       // aws-cli/2.34.3 on a 3-page local stub, 2026-09-19]
       const marker = typeof raw?.Marker === "string" && raw.Marker.length > 0 ? raw.Marker : null;
-      const hasMore = raw?.IsTruncated === true || marker !== null;
+      // hasMore follows the marker alone: a `true` with nothing to resume from
+      // is a promise the caller cannot act on. That combination is a malformed
+      // response, so it is surfaced as a warning instead of being dropped.
+      const hasMore = marker !== null;
+      const truncatedWithoutMarker = raw?.IsTruncated === true && marker === null;
       const allowed = results.filter((r) => r.decision === "allowed").length;
       // Count unknown separately so it isn't silently folded into denied.
       // unknown is the malformed-response fallback -- the decision was missing,
@@ -537,6 +562,12 @@ export const iamSimulateTools: readonly Tool[] = [
           results,
           marker,
           hasMore,
+          ...(truncatedWithoutMarker
+            ? {
+                warning:
+                  "IAM reported IsTruncated: true but returned no Marker, so there is no cursor to resume from and these results may be incomplete. Re-run the call; if it repeats, split actions/resources across smaller calls.",
+              }
+            : {}),
         },
       };
     },

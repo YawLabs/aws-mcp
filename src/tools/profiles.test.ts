@@ -321,6 +321,65 @@ sso_session = my-org
   it("returns null when the profile doesn't exist", () => {
     assert.equal(resolveProfileStartUrl("[default]\n", "missing"), null);
   });
+
+  it("follows source_profile (an assume-role chain) to the SSO profile it starts from", () => {
+    const text = `
+[sso-session org]
+sso_start_url = https://chain.awsapps.com/start
+sso_region = us-east-1
+
+[profile base]
+sso_session = org
+sso_account_id = 111111111111
+sso_role_name = Admin
+
+[profile mid]
+role_arn = arn:aws:iam::222222222222:role/Mid
+source_profile = base
+
+[profile top]
+role_arn = arn:aws:iam::333333333333:role/Top
+source_profile = mid
+`;
+    assert.equal(resolveProfileStartUrl(text, "mid"), "https://chain.awsapps.com/start");
+    assert.equal(resolveProfileStartUrl(text, "top"), "https://chain.awsapps.com/start");
+  });
+
+  it("returns null for a chain that never reaches SSO, or names a missing profile", () => {
+    const text = `
+[profile keys]
+aws_access_key_id = AKIAEXAMPLE
+
+[profile role]
+role_arn = arn:aws:iam::222222222222:role/R
+source_profile = keys
+
+[profile dangling]
+role_arn = arn:aws:iam::222222222222:role/R
+source_profile = nowhere
+`;
+    assert.equal(resolveProfileStartUrl(text, "role"), null);
+    assert.equal(resolveProfileStartUrl(text, "dangling"), null);
+  });
+
+  it("terminates on a source_profile cycle (including a self-reference)", () => {
+    const text = `
+[profile a]
+role_arn = arn:aws:iam::111111111111:role/A
+source_profile = b
+
+[profile b]
+role_arn = arn:aws:iam::222222222222:role/B
+source_profile = a
+
+[profile self]
+role_arn = arn:aws:iam::333333333333:role/S
+source_profile = self
+`;
+    assert.equal(resolveProfileStartUrl(text, "a"), null);
+    assert.equal(resolveProfileStartUrl(text, "b"), null);
+    assert.equal(resolveProfileStartUrl(text, "self"), null);
+  });
 });
 
 describe("aws_list_profiles handler", () => {

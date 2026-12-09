@@ -1679,3 +1679,137 @@ describe("aws_script description names what is NOT bound", () => {
     assert.match(tool.description, /default 50/);
   });
 });
+
+describe("aws_script full-pass fixes", () => {
+  it("issues no aws.* call after the wall-clock timeout, even when the script swallows the rejection", async () => {
+    // A timed-out script is abandoned, not killed. Before the gate its loop
+    // kept going -- measured 8 more deletes after a 250ms timeout.
+    const { handlers, calls } = makeMockHandlers({
+      resource: {
+        delete: () => new Promise<unknown>((resolve) => setTimeout(() => resolve({ deleted: true }), 30)),
+      },
+    });
+    let caught: (Error & { logs?: string[] }) | undefined;
+    try {
+      await runScript(
+        {
+          code: `
+            for (let i = 0; i < 20; i++) {
+              try {
+                await aws.resource.delete({ typeName: "AWS::S3::Bucket", identifier: "b" + i });
+              } catch (e) {
+                console.log("rejected:", e instanceof Error, e.message);
+              }
+            }
+            return "done";
+          `,
+          timeoutMs: 100,
+        },
+        handlers,
+      );
+    } catch (e) {
+      caught = e as Error & { logs?: string[] };
+    }
+    assert.ok(caught, "expected runScript to throw on timeout");
+    assert.match(caught.message, /timed out after 100ms/);
+    const atTimeout = calls.length;
+    assert.ok(atTimeout < 20, `expected the loop to be cut short, saw ${atTimeout} calls`);
+    // Give the abandoned loop ample time to run on; it must not start another call.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(calls.length, atTimeout, "a bridge call started after the timeout");
+    // The script saw a realm-local Error naming the timeout for every later call.
+    const rejected = (caught.logs ?? []).filter((l) => l.startsWith("[log] rejected:"));
+    assert.ok(rejected.length > 0, "expected the post-timeout calls to reject inside the script");
+    for (const line of rejected) {
+      assert.match(line, /rejected: true aws_script .*this aws\.\* call was not started/);
+    }
+  });
+
+  it("paginateAll starts page 1 at the caller's startingToken", async () => {
+    const seen: unknown[] = [];
+    const fakePaginateTool: Tool = {
+      name: "aws_paginate",
+      description: "",
+      annotations: {},
+      inputSchema: z.object({}).passthrough() as unknown as Tool["inputSchema"],
+      handler: async (input) => {
+        seen.push((input as { startingToken?: unknown }).startingToken);
+        return seen.length === 1
+          ? { ok: true, data: { result: ["x"], nextToken: "t2", hasMore: true } }
+          : { ok: true, data: { result: ["y"], nextToken: null, hasMore: false } };
+      },
+    };
+    const paginateAll = buildPaginateAll(fakePaginateTool);
+    const out = (await paginateAll({ service: "s3api", operation: "list-objects-v2", startingToken: "resume-1" })) as {
+      items: unknown[];
+    };
+    assert.deepEqual(seen, ["resume-1", "t2"]);
+    assert.deepEqual(out.items, ["x", "y"]);
+
+    // An empty token is "no token", not a token to send.
+    seen.length = 0;
+    await paginateAll({ service: "s3api", operation: "list-objects-v2", startingToken: "" });
+    assert.equal(seen[0], undefined);
+  });
+
+  it("serializes the return value exactly once and returns detached host-realm data", async () => {
+    const r = await tool.handler({
+      code: `let n = 0; return { get v() { n++; return n; }, list: [1, 2] };`,
+    });
+    assert.equal(r.ok, true);
+    const result = (r.data as { result: { v: unknown; list: unknown } }).result;
+    // A plain data property holding the FIRST read -- not a live getter that a
+    // second stringify (index.ts) would advance to 2.
+    const desc = Object.getOwnPropertyDescriptor(result, "v");
+    assert.equal(desc?.value, 1);
+    assert.equal(desc?.get, undefined);
+    assert.equal(JSON.stringify(result), '{"v":1,"list":[1,2]}');
+    // Host realm: the sandbox's Object/Array would fail these.
+    assert.equal(Object.getPrototypeOf(result), Object.prototype);
+    // biome-ignore lint/suspicious/useIsArray: the realm of the Array constructor is what this asserts.
+    assert.ok(result.list instanceof Array);
+  });
+
+  it("hands bridge results to the script as sandbox-realm values (instanceof Array holds)", async () => {
+    const { handlers } = makeMockHandlers({
+      call: async () => ({ command: "aws s3api list-buckets", result: [{ Name: "a" }, { Name: "b" }] }),
+    });
+    const r = await runScript(
+      {
+        code: `
+          const r = await aws.call({ service: "s3api", operation: "list-buckets" });
+          return [r instanceof Object, r.result instanceof Array, r.result[0] instanceof Object, r.result.map((b) => b.Name).join(",")];
+        `,
+      },
+      handlers,
+    );
+    assert.deepEqual(plain(r.data), [true, true, true, "a,b"]);
+  });
+
+  it("bounds console capture work to the line cap without changing the visible line", async () => {
+    const { handlers } = makeMockHandlers();
+    const r = await runScript(
+      {
+        code: `
+          let reads = 0;
+          const big = [];
+          for (let i = 0; i < 20000; i++) big.push({ get x() { reads++; return 1; } });
+          console.log("big:", big);
+          let skippedToJSON = 0;
+          console.log("y".repeat(5000), { toJSON() { skippedToJSON++; return 1; } });
+          console.log("small", { a: 1 }, [2]);
+          return { reads, skippedToJSON };
+        `,
+      },
+      handlers,
+    );
+    const stats = plain(r.data) as { reads: number; skippedToJSON: number };
+    // Only the elements that fit under the 4KB cap are descended into.
+    assert.ok(stats.reads < 2000, `expected bounded getter reads, saw ${stats.reads}`);
+    assert.equal(stats.skippedToJSON, 0, "an argument entirely past the cap should not be rendered");
+    const full = `big: ${JSON.stringify(Array.from({ length: 20000 }, () => ({ x: 1 })))}`;
+    assert.equal(r.logs[0], `[log] ${full.slice(0, 4096)}... [line truncated]`);
+    assert.equal(r.logs[1], `[log] ${"y".repeat(4096)}... [line truncated]`);
+    assert.equal(r.logs[2], `[log] small {"a":1} [2]`);
+  });
+});

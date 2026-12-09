@@ -83,8 +83,19 @@ interface LoginStartResult {
   target: LoginTarget;
 }
 
+/**
+ * The ToolResult.errorKind a start failure maps to, using the existing kinds:
+ *   bad_input     -- the target name was rejected before anything ran
+ *   spawn_failure -- no usable CLI: unresolvable, unspawnable, too old for
+ *                    `--sso-session`, or it fell back to the PKCE flow
+ *   timeout       -- no verification URL within the URL wait
+ *   nonzero_exit  -- the CLI exited before printing a URL + code
+ */
+export type LoginStartErrorKind = "bad_input" | "spawn_failure" | "timeout" | "nonzero_exit";
+
 interface LoginStartError {
   ok: false;
+  kind: LoginStartErrorKind;
   error: string;
   rawOutput?: string;
 }
@@ -94,6 +105,9 @@ interface LoginWaitResult {
   exitCode: number | null;
   error?: string;
   rawOutput?: string;
+  /** Set (true) only when waitForLogin's signal aborted the WAIT. The login
+   *  itself is untouched and still claimable by a later waitForLogin. */
+  cancelled?: true;
 }
 
 interface LoginSession {
@@ -137,6 +151,14 @@ interface LoginSession {
 }
 
 const sessions = new Map<string, LoginSession>();
+
+/**
+ * Every `aws sso login` child that has not closed yet -- including ones still
+ * waiting for their URL + code, which are not in `sessions` yet. Only
+ * shutdownLoginSessions reads it: without it a transport close mid-start would
+ * leave that child running until its URL wait (15 s) fired.
+ */
+const liveLoginProcs = new Set<ChildProcess>();
 
 /**
  * Dedupe-key -> in-flight startSsoLogin promise. Guards against the race
@@ -344,8 +366,8 @@ const VERSION_PROBE_TIMEOUT_MS = 2_000;
 const MAX_VERSION_PROBE_BYTES = 64 * 1024;
 
 /**
- * probe key -> in-flight/settled parsed-version promise (null = unknown).
- * Cached because the answer is a property of the binary on PATH, not of the
+ * probe key -> in-flight/settled parsed-version promise. A probe that settles
+ * null (unknown) is evicted, so only a parsed version stays cached. Cached because the answer is a property of the binary on PATH, not of the
  * login attempt: paying a spawn per login would put ~200-400ms on the one
  * interaction where the user is already waiting.
  */
@@ -445,6 +467,13 @@ function probeCliVersion(
   });
 
   cliVersions.set(key, probe);
+  // Cache only a real answer. null is "unknown" (spawn failure, timeout,
+  // unparseable output) -- often transient, e.g. a cold start past the 2s bound
+  // -- and caching it would pin "assume modern" for the life of the process,
+  // so an old CLI would skip the 2.9.0 gate and lose --use-device-code forever.
+  void probe.then((v) => {
+    if (v === null && cliVersions.get(key) === probe) cliVersions.delete(key);
+  });
   return probe;
 }
 
@@ -544,6 +573,7 @@ export function startSsoLogin(
   if (!isValidProfileName(target.name)) {
     return Promise.resolve({
       ok: false,
+      kind: "bad_input",
       error: `Invalid ${target.kind === "profile" ? "profile" : "sso-session"} name '${target.name}'. Must be 1-128 chars from [A-Za-z0-9_+=,.@:-]; the first char must be a letter, digit, or one of _+,.@: (not '-' or '=').`,
     });
   }
@@ -570,7 +600,7 @@ async function doStartSsoLogin(
   // is nothing to probe, and the caller gets the resolver's message instead of
   // waiting out the probe and then the URL timeout.
   const resolution = resolveAwsCommand({ explicit: opts.command, env: opts.env ?? process.env });
-  if (!resolution.ok) return { ok: false, error: resolution.error };
+  if (!resolution.ok) return { ok: false, kind: "spawn_failure", error: resolution.error };
   const command = resolution.command;
   const prefixArgs = opts.prefixArgs ?? [];
   const urlWaitMs = opts.urlWaitMs ?? URL_WAIT_MS;
@@ -588,6 +618,7 @@ async function doStartSsoLogin(
     const min = SSO_SESSION_MIN_CLI;
     return {
       ok: false,
+      kind: "spawn_failure",
       error: `aws CLI ${v} predates --sso-session (${min.major}.${min.minor}.${min.patch}). Upgrade the AWS CLI v2 (2.22.0 or newer recommended).`,
     };
   }
@@ -618,13 +649,16 @@ async function doStartSsoLogin(
     } catch (err) {
       resolve({
         ok: false,
+        kind: "spawn_failure",
         error: `Failed to spawn '${command}': ${err instanceof Error ? err.message : String(err)}. Is the AWS CLI installed and on PATH?`,
       });
       return;
     }
+    liveLoginProcs.add(proc);
 
     let stdoutBuf = "";
     let stderrBuf = "";
+    let stdoutBytes = 0;
     let stderrBytes = 0;
     let urlSeen: string | null = null;
     let codeSeen: string | null = null;
@@ -680,6 +714,7 @@ async function doStartSsoLogin(
         killProc(proc);
         resolve({
           ok: false,
+          kind: "timeout",
           error: `Timed out after ${urlWaitMs / 1000}s waiting for 'aws sso login' to print a verification URL. The AWS CLI may be misconfigured, or the ${describeTarget(target)} may not be set up for SSO.`,
           rawOutput: clampRawOutput(stdoutBuf + stderrBuf),
         });
@@ -703,6 +738,7 @@ async function doStartSsoLogin(
       killProc(proc);
       resolve({
         ok: false,
+        kind: "spawn_failure",
         error: `'aws sso login' used the PKCE authorization-code flow, which prints a verification URL but no short code for this server to surface. ${
           useDeviceCode
             ? "aws-mcp passed --use-device-code and this AWS CLI did not honor it."
@@ -714,7 +750,14 @@ async function doStartSsoLogin(
     };
 
     proc.stdout?.on("data", (chunk: Buffer) => {
+      // Same memory bound as stderr: a runaway CLI must not balloon stdoutBuf.
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > MAX_STDERR_BYTES) return;
       stdoutBuf += stdoutDecoder.write(chunk);
+      // Once settled the start has its answer; keep buffering (bounded) for
+      // the exit result's rawOutput, but stop re-scanning the whole buffer
+      // with four regexes on every chunk.
+      if (settled) return;
       const regional = parseRegionalDeviceBanner(stdoutBuf);
       if (regional) {
         urlSeen = regional.url;
@@ -842,6 +885,7 @@ async function doStartSsoLogin(
     });
 
     proc.on("close", () => {
+      liveLoginProcs.delete(proc);
       // Start-failure fallback: the subprocess closed without ever emitting a
       // parseable URL+code, so the start Promise was never resolved by the
       // stdout handler. 'close' guarantees all 'data' events have already
@@ -853,6 +897,7 @@ async function doStartSsoLogin(
         clearTimeout(urlTimeout);
         resolve({
           ok: false,
+          kind: "nonzero_exit",
           error: exitResult?.error ?? "aws sso login exited before printing a verification URL",
           rawOutput: exitResult?.rawOutput,
         });
@@ -860,6 +905,8 @@ async function doStartSsoLogin(
     });
 
     proc.on("error", (err) => {
+      // A spawn-time error never emits 'close'; drop it here too.
+      liveLoginProcs.delete(proc);
       // Also resolve `completion` so any waitForLogin caller that already has
       // the sessionId doesn't hang forever when the subprocess errors after
       // URL+code were emitted (settled=true, session registered).
@@ -882,6 +929,7 @@ async function doStartSsoLogin(
         clearTimeout(urlTimeout);
         resolve({
           ok: false,
+          kind: "spawn_failure",
           error: errorMsg,
         });
       }
@@ -964,8 +1012,14 @@ export function getLoginTarget(sessionId: string): LoginTarget | null {
 /**
  * Block until the specified login session finishes (user completed auth in
  * browser, or subprocess exited with an error).
+ *
+ * `signal` aborts the WAIT only: the result is `{ ok: false, cancelled: true }`
+ * and the session is left exactly as it was -- the login keeps running and a
+ * later waitForLogin can still claim it. A client giving up on one
+ * aws_login_complete call is not a reason to throw away a device code the user
+ * may be typing in right now.
  */
-export async function waitForLogin(sessionId: string): Promise<LoginWaitResult> {
+export async function waitForLogin(sessionId: string, signal?: AbortSignal): Promise<LoginWaitResult> {
   const session = sessions.get(sessionId);
   if (!session) {
     return {
@@ -974,17 +1028,36 @@ export async function waitForLogin(sessionId: string): Promise<LoginWaitResult> 
       error: `No active login session with id '${sessionId}'. It may have already completed (waitForLogin is fire-once -- the session is dropped after the first call resolves) or it may never have started. If a prior aws_login_complete already returned success for this id, the login is done; run aws_whoami to confirm rather than starting over. Otherwise call aws_login_start first.`,
     };
   }
+  const cancelled: LoginWaitResult = {
+    ok: false,
+    exitCode: null,
+    cancelled: true,
+    error: `Cancelled by the client while waiting for login session '${sessionId}'. The login is still running; call aws_login_complete with the same sessionId to keep waiting.`,
+  };
+  if (signal?.aborted) return cancelled;
+  let onAbort: (() => void) | undefined;
+  const aborted = signal
+    ? new Promise<null>((resolve) => {
+        onAbort = () => resolve(null);
+        signal.addEventListener("abort", onAbort, { once: true });
+      })
+    : null;
+  let result: LoginWaitResult | null;
   try {
-    const result = await session.completion;
-    return result;
+    result = aborted ? await Promise.race([session.completion, aborted]) : await session.completion;
   } finally {
-    if (session.ttlTimer) clearTimeout(session.ttlTimer);
-    // The reap timer only exists to bound sessions nobody claims; this call IS
-    // the claim, so drop it rather than leaving a timer pointing at a key we're
-    // about to delete.
-    if (session.reapTimer) clearTimeout(session.reapTimer);
-    sessions.delete(sessionId);
+    if (onAbort) signal?.removeEventListener("abort", onAbort);
   }
+  if (result === null) return cancelled;
+  if (session.ttlTimer) clearTimeout(session.ttlTimer);
+  // The reap timer only exists to bound sessions nobody claims; this call IS
+  // the claim, so drop it rather than leaving a timer pointing at a key we're
+  // about to delete.
+  if (session.reapTimer) clearTimeout(session.reapTimer);
+  // Only if the entry is still this session: a shutdown (or test reset) may
+  // already have dropped it.
+  if (sessions.get(sessionId) === session) sessions.delete(sessionId);
+  return result;
 }
 
 /**
@@ -1001,8 +1074,9 @@ export function _hasSession(sessionId: string): boolean {
   return sessions.has(sessionId);
 }
 
-/** For tests — drop any in-flight sessions. Not exported via the MCP surface. */
-export function _clearSessions(): void {
+/** Kill every registered session's child and drop the sessions, their timers
+ *  and the start-dedupe map. Shared by shutdownLoginSessions and _clearSessions. */
+function dropAllSessions(): void {
   for (const session of sessions.values()) {
     if (session.ttlTimer) clearTimeout(session.ttlTimer);
     if (session.reapTimer) clearTimeout(session.reapTimer);
@@ -1010,4 +1084,24 @@ export function _clearSessions(): void {
   }
   sessions.clear();
   pendingStarts.clear();
+}
+
+/**
+ * Tear down every login this process started: kill each live `aws sso login`
+ * child (registered sessions AND starts still waiting for their URL + code),
+ * clear their TTL / reap timers, and drop the session and dedupe maps. For
+ * the server's transport-close path -- no client is left to complete a login,
+ * and an orphaned child would otherwise run until its 10-minute TTL. A waiter
+ * still blocked in waitForLogin resolves through the killed child's exit.
+ * Idempotent.
+ */
+export function shutdownLoginSessions(): void {
+  dropAllSessions();
+  for (const proc of liveLoginProcs) killProc(proc);
+  liveLoginProcs.clear();
+}
+
+/** For tests — drop any in-flight sessions. Not exported via the MCP surface. */
+export function _clearSessions(): void {
+  dropAllSessions();
 }

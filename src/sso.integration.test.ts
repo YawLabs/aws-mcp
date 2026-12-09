@@ -5,7 +5,7 @@
  */
 
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -17,6 +17,7 @@ import {
   findActiveSession,
   findActiveSessionByProfile,
   getLoginTarget,
+  shutdownLoginSessions,
   startSsoLogin,
   waitForLogin,
 } from "./sso.js";
@@ -273,6 +274,47 @@ describe("waitForLogin — session management", () => {
     const second = await waitForLogin(start.sessionId);
     assert.equal(second.ok, false);
     assert.match(second.error ?? "", /No active login session/);
+  });
+});
+
+describe("shutdownLoginSessions -- transport-close teardown", () => {
+  it("kills a registered login and a start still waiting for its URL, and drops the sessions", async () => {
+    // Registered: URL + code printed, child alive until killed.
+    const live = await startSsoLogin("shutdown-live", fakeOpts("happy_hold", 30_000));
+    assert.equal(live.ok, true);
+    if (!live.ok) return;
+    const waiter = waitForLogin(live.sessionId);
+
+    // Pending: a child that never prints anything. useDeviceCode pins the argv
+    // so no version probe runs and the spawn happens synchronously inside
+    // startSsoLogin -- it is in flight the moment the call returns.
+    const dir = mkdtempSync(join(tmpdir(), "aws-mcp-shutdown-"));
+    const sleeper = join(dir, "sleeper.mjs");
+    writeFileSync(sleeper, "setTimeout(() => {}, 600000);\n");
+    try {
+      const pendingStart = startSsoLogin("shutdown-pending", {
+        command: process.execPath,
+        prefixArgs: [sleeper],
+        urlWaitMs: 120_000,
+        useDeviceCode: true,
+      });
+      const t0 = Date.now();
+      shutdownLoginSessions();
+
+      assert.equal(_hasSession(live.sessionId), false, "the registered session must be dropped");
+      assert.equal(findActiveSessionByProfile("shutdown-live"), null);
+      const waited = await waiter;
+      assert.equal(waited.ok, false, "a waiter resolves through the killed child's exit");
+      const pending = await pendingStart;
+      assert.equal(pending.ok, false);
+      if (pending.ok) return;
+      assert.equal(pending.kind, "nonzero_exit");
+      // Well under the 120 s URL wait: only the kill can have settled it.
+      assert.ok(Date.now() - t0 < 60_000, `pending start settled after ${Date.now() - t0}ms`);
+      shutdownLoginSessions(); // idempotent
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -707,6 +749,23 @@ describe("startSsoLogin — CLI version probe", () => {
       // below is a real measurement and not a file that never got written.
       assert.ok(probeCount() >= 1, "probe never spawned -- counter side channel is broken");
       assert.equal(probeCount(), 1, "second login re-probed; the version cache is not being consulted");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not cache an unknown (null) version: the next login probes again", async () => {
+    // "none" prints no version line and exits, so the probe parses null. A
+    // cached null would pin "assume modern" for the life of the process -- a
+    // transient probe failure would then skip the 2.9.0 gate forever.
+    _clearCliVersionCache();
+    const { dir, probeCount, opts } = counterOpts("device_code_flag_echo", { AWS_MCP_FAKE_CLI_VERSION: "none" });
+    try {
+      const a = await startSsoLogin("probe-null-a", opts);
+      const b = await startSsoLogin("probe-null-b", opts);
+      assert.equal(a.ok, true);
+      assert.equal(b.ok, true);
+      assert.equal(probeCount(), 2, "an unknown version was cached instead of re-probed");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

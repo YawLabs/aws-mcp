@@ -64,7 +64,10 @@ function fakeResponse(opts: {
    * called as the stalled read begins.
    */
   onStall?: () => void;
-  /** json() never settles; this is called as it begins. */
+  /**
+   * The body (json() or text(), whichever the handler reads) never settles;
+   * this is called as it begins.
+   */
   onJsonStall?: () => void;
   /**
    * Called when the body is cancelled, through the stream or its reader. Set
@@ -132,7 +135,13 @@ function fakeResponse(opts: {
     },
     text: async () => {
       if (opts.textThrows) throw new Error("stream error");
-      return opts.text ?? "";
+      if (opts.onJsonStall) {
+        opts.onJsonStall();
+        return new Promise<never>(() => {});
+      }
+      // The search handler reads its JSON through text() (readBodyWithCap), so
+      // a `json` fixture is also served as its serialized text.
+      return opts.text ?? (opts.json !== undefined ? JSON.stringify(opts.json) : "");
     },
   } as unknown as Response;
 }
@@ -909,6 +918,25 @@ describe("paginateContent", () => {
     assert.equal(p.hasMore, false);
     assert.equal(p.startIndex, 5);
   });
+
+  it("never ends a window between the halves of a surrogate pair", () => {
+    // "ab" + U+1F600 (two UTF-16 units) + "cd": a 3-unit window would end
+    // after the high surrogate.
+    const doc = "ab\u{1F600}cd";
+    const p = paginateContent(doc, 0, 3);
+    assert.equal(p.content, "ab");
+    assert.equal(p.endIndex, 2);
+    assert.equal(p.nextStartIndex, 2);
+    const next = paginateContent(doc, 2, 3);
+    assert.equal(next.content, "\u{1F600}c");
+    assert.equal(p.content + next.content + paginateContent(doc, next.endIndex, 3).content, doc);
+  });
+
+  it("still advances when the only unit in the window is a high surrogate", () => {
+    const p = paginateContent("\u{1F600}x", 0, 1);
+    assert.equal(p.content, "\u{1F600}");
+    assert.equal(p.nextStartIndex, 2);
+  });
 });
 
 describe("aws_docs_search handler", () => {
@@ -949,6 +977,44 @@ describe("aws_docs_search handler", () => {
     const r = await search.handler({ query: "x" });
     assert.equal(r.ok, false);
     assert.match(r.error ?? "", /503/);
+  });
+
+  it("refuses an over-cap search body by Content-Length without reading it", async () => {
+    let cancelled = 0;
+    const fetchImpl = (async () =>
+      fakeResponse({
+        contentType: "application/json",
+        contentLength: String(6 * 1024 * 1024),
+        textThrows: true,
+        onCancel: () => cancelled++,
+      })) as unknown as typeof fetch;
+    const [search] = buildDocsTools(fetchImpl);
+    const r = await search.handler({ query: "x" });
+    assert.equal(r.ok, false);
+    assert.match(r.error ?? "", /more than 5 MB \(content-length 6291456 bytes\)/);
+    assert.equal(cancelled, 1, "the refused body is released");
+  });
+
+  it("stops a streamed search body at the cap", async () => {
+    const chunk = new Uint8Array(1024 * 1024).fill(0x20);
+    const fetchImpl = (async () =>
+      fakeResponse({
+        contentType: "application/json",
+        bodyChunks: [chunk, chunk, chunk, chunk, chunk, chunk],
+      })) as unknown as typeof fetch;
+    const [search] = buildDocsTools(fetchImpl);
+    const r = await search.handler({ query: "x" });
+    assert.equal(r.ok, false);
+    assert.match(r.error ?? "", /AWS docs search returned more than 5 MB/);
+  });
+
+  it("reports a non-JSON search body", async () => {
+    const fetchImpl = (async () =>
+      fakeResponse({ contentType: "text/html", text: "<html>maintenance</html>" })) as unknown as typeof fetch;
+    const [search] = buildDocsTools(fetchImpl);
+    const r = await search.handler({ query: "x" });
+    assert.equal(r.ok, false);
+    assert.match(r.error ?? "", /non-JSON body/);
   });
 
   it("releases the body of an HTTP error it does not read", async () => {

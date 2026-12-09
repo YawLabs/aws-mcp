@@ -22,7 +22,7 @@ import {
 } from "../sso-config.js";
 import { _resetUnparseableExpiryDedupe, findCachedSsoToken } from "../sso-token.js";
 import { parseSsoSessions, resolveProfileStartUrl } from "./profiles.js";
-import type { Tool, ToolResult } from "./tool.js";
+import type { Tool, ToolContext, ToolResult } from "./tool.js";
 
 // The token-cache readers moved to src/sso-token.ts (shared with the Identity
 // Center discovery tools). Re-exported so existing importers -- the test suites
@@ -80,10 +80,13 @@ function projectSsoToken(
 }
 
 /**
- * Resolve a profile's SSO start URL by reading the AWS config file (the same
- * one the CLI reads: AWS_CONFIG_FILE, else ~/.aws/config). Returns null if the
- * config file isn't readable or the profile isn't SSO-backed; callers then
- * fall back to the legacy "first valid token" behavior.
+ * Resolve the SSO start URL a profile's credentials come from, by reading the
+ * AWS config file (the same one the CLI reads: AWS_CONFIG_FILE, else
+ * ~/.aws/config) and following source_profile chains (resolveProfileStartUrl).
+ * Returns undefined if the config file isn't readable or the chain isn't
+ * SSO-backed. Callers must then report NO token rather than an unfiltered
+ * one: the freshest token in a shared cache can belong to another Identity
+ * Center instance entirely.
  */
 function startUrlForProfile(profile: string): string | undefined {
   try {
@@ -119,13 +122,17 @@ async function ensureSsoSessionBlock(
   ssoRegion: string | undefined,
 ): Promise<
   | { ok: true; outcome: SessionBlockOutcome; startUrl: string; ssoRegion: string; configPath: string }
-  | { ok: false; error: string }
+  | { ok: false; errorKind: "bad_input" | "unexpected"; error: string }
 > {
   const configPath = resolveAwsConfigPath();
-  if (configPath === "") return { ok: false, error: EMPTY_CONFIG_FILE_ERROR };
+  if (configPath === "") return { ok: false, errorKind: "bad_input", error: EMPTY_CONFIG_FILE_ERROR };
   let result:
     | { ok: true; outcome: SessionBlockOutcome; startUrl: string; ssoRegion: string; configPath: string }
-    | { ok: false; error: string } = { ok: false, error: "internal: session block not evaluated" };
+    | { ok: false; errorKind: "bad_input" | "unexpected"; error: string } = {
+    ok: false,
+    errorKind: "unexpected",
+    error: "internal: session block not evaluated",
+  };
   try {
     await withLockedAtomicWrite(
       configPath,
@@ -135,6 +142,7 @@ async function ensureSsoSessionBlock(
           if (startUrl === undefined || ssoRegion === undefined) {
             result = {
               ok: false,
+              errorKind: "bad_input",
               error: `No [sso-session ${name}] in ${configPath}. Pass startUrl and ssoRegion to create it.`,
             };
             return null;
@@ -146,6 +154,7 @@ async function ensureSsoSessionBlock(
           if (!block.ssoStartUrl || !block.ssoRegion) {
             result = {
               ok: false,
+              errorKind: "bad_input",
               error: `[sso-session ${name}] in ${configPath} has no sso_start_url / sso_region. Pass startUrl and ssoRegion, or fix the block.`,
             };
             return null;
@@ -166,6 +175,7 @@ async function ensureSsoSessionBlock(
         if (!block.managed) {
           result = {
             ok: false,
+            errorKind: "bad_input",
             error: `[sso-session ${name}] in ${configPath} was not created by aws-mcp and has sso_start_url=${block.ssoStartUrl ?? "(unset)"} / sso_region=${block.ssoRegion ?? "(unset)"}. Pick a different ssoSession name, or edit the file yourself.`,
           };
           return null;
@@ -181,6 +191,7 @@ async function ensureSsoSessionBlock(
   } catch (err) {
     return {
       ok: false,
+      errorKind: "unexpected",
       error: `Could not update ${configPath}: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
@@ -290,7 +301,7 @@ async function startSessionLoginLocked(
   startUrl: string | undefined,
 ): Promise<ToolResult> {
   const block = await ensureSsoSessionBlock(i.ssoSession, startUrl, i.ssoRegion);
-  if (!block.ok) return { ok: false, error: block.error };
+  if (!block.ok) return { ok: false, errorKind: block.errorKind, error: block.error };
 
   const target: LoginTarget = { kind: "sso-session", name: i.ssoSession };
   const common = {
@@ -334,7 +345,7 @@ async function startSessionLoginLocked(
     };
   }
   const result = await _startSsoLoginImpl(target, { env: envWithoutProfile(process.env), dedupeTag: wantConfig });
-  if (!result.ok) return { ok: false, error: result.error, rawBody: result.rawOutput };
+  if (!result.ok) return { ok: false, errorKind: result.kind, error: result.error, rawBody: result.rawOutput };
   sessionLoginConfig.set(result.sessionId, wantConfig);
   return {
     ok: true,
@@ -438,16 +449,14 @@ export const authTools: readonly Tool[] = [
           rawBody: identity.rawBody,
         };
       }
-      // startUrlForProfile returns undefined for non-SSO profiles (no
-      // sso_start_url in ~/.aws/config). When that happens, the startUrl
-      // filter is absent and findCachedSsoToken falls back to the legacy
-      // "any valid token" behavior (returns the freshest non-expired token
-      // regardless of which SSO instance it belongs to). This is best-effort
-      // -- callers with non-SSO profiles get a token hint when one is cached
-      // from any SSO login, and no hint when the cache is empty. The
-      // multi-org misread is only a risk when two SSO instances share one
-      // cache; a non-SSO profile has no SSO instance to misread against.
-      const cachedToken = findCachedSsoToken(undefined, { startUrl: startUrlForProfile(useProfile) });
+      // startUrlForProfile follows source_profile, so an assume-role profile
+      // chained off an SSO profile reports that SSO profile's token. When no
+      // start URL resolves (static keys, credential_process, an unreadable
+      // config) ssoToken is null: an unfiltered lookup would return the
+      // freshest token in the shared cache, which may belong to a different
+      // Identity Center instance than anything this profile uses.
+      const startUrl = startUrlForProfile(useProfile);
+      const cachedToken = startUrl ? findCachedSsoToken(undefined, { startUrl }) : null;
 
       return {
         ok: true,
@@ -550,6 +559,7 @@ export const authTools: readonly Tool[] = [
       if (!result.ok) {
         return {
           ok: false,
+          errorKind: result.kind,
           error: result.error,
           rawBody: result.rawOutput,
         };
@@ -587,11 +597,16 @@ export const authTools: readonly Tool[] = [
         ),
       region: z.string().optional().describe("Region for the post-login identity check."),
     }),
-    handler: async (input: unknown): Promise<ToolResult> => {
+    handler: async (input: unknown, ctx?: ToolContext): Promise<ToolResult> => {
       const { sessionId, profile, region } = input as { sessionId: string; profile?: string; region?: string };
       // Read BEFORE waitForLogin, which claims (deletes) the session entry.
       const target = getLoginTarget(sessionId);
-      const waitResult = await waitForLogin(sessionId);
+      // A client cancel ends this WAIT, not the login: the user may be typing
+      // the device code right now, and the same sessionId stays claimable.
+      const waitResult = await waitForLogin(sessionId, ctx?.signal);
+      if (waitResult.cancelled) {
+        return { ok: false, errorKind: "cancelled", error: waitResult.error ?? "Cancelled by the client." };
+      }
       if (!waitResult.ok) {
         return {
           ok: false,
@@ -639,7 +654,9 @@ export const authTools: readonly Tool[] = [
           rawBody: identity.rawBody,
         };
       }
-      const cachedToken = findCachedSsoToken(undefined, { startUrl: startUrlForProfile(useProfile) });
+      // Same rule as aws_whoami: no resolvable start URL, no token report.
+      const profileStartUrl = startUrlForProfile(useProfile);
+      const cachedToken = profileStartUrl ? findCachedSsoToken(undefined, { startUrl: profileStartUrl }) : null;
       return {
         ok: true,
         data: {
@@ -679,6 +696,16 @@ export const authTools: readonly Tool[] = [
       const threshold = thresholdMinutes ?? 10;
       const useProfile = profile || getProfile();
       const startUrl = startUrlForProfile(useProfile);
+      if (!startUrl) {
+        // Nothing to refresh. Reading the cache unfiltered could report another
+        // org's token as "ok", and spawning `aws sso login --profile X` for a
+        // non-SSO profile just fails after the URL wait.
+        return {
+          ok: false,
+          errorKind: "bad_input",
+          error: `Profile '${useProfile}' is not SSO-backed: no sso_start_url resolves for it (directly, through its sso_session, or through a source_profile chain) in ${resolveAwsConfigPath() || "the AWS config file"}. Only SSO tokens can be refreshed; check credentials with aws_whoami.`,
+        };
+      }
       const cachedToken = findCachedSsoToken(undefined, { startUrl });
 
       if (cachedToken && cachedToken.minutesLeft >= threshold) {
@@ -721,7 +748,7 @@ export const authTools: readonly Tool[] = [
       // call covers both paths uniformly.
       const loginResult = await _startSsoLoginImpl(useProfile);
       if (!loginResult.ok) {
-        return { ok: false, error: loginResult.error, rawBody: loginResult.rawOutput };
+        return { ok: false, errorKind: loginResult.kind, error: loginResult.error, rawBody: loginResult.rawOutput };
       }
       return {
         ok: true,

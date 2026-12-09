@@ -28,7 +28,9 @@
  * Exit 1 when the floor is behind the latest release, UNLESS
  * AWS_MCP_ALLOW_STALE_OAM=1, which is the deliberate, visible way to ship a
  * release anyway. Exit 0 when the network is unavailable: a checker that turns an
- * offline machine into a failed release would just get switched off.
+ * offline machine into a failed release would just get switched off. An HTTP
+ * error answer (403 rate limit, 5xx) also exits 0, but prints a WARNING line so
+ * the skipped check is visible; release.sh passes GH_TOKEN to avoid the 403.
  */
 
 import { readFileSync, realpathSync } from "node:fs";
@@ -192,7 +194,14 @@ async function fetchLatestOam() {
   const token = process.env.GH_TOKEN ?? process.env.GITHUB_TOKEN;
   if (token) headers.authorization = `Bearer ${token}`;
   const res = await fetch(OAM_RELEASES_API, { headers, signal });
-  if (!res.ok) throw new Error(`GitHub API answered ${res.status}`);
+  if (!res.ok) {
+    // An ANSWER that is not a release (403 rate limit, 401 bad token, 5xx) is not
+    // the offline case the header excuses: the machine reached GitHub and the
+    // check still did not run. Tagged so main() can say so loudly.
+    const err = new Error(`GitHub API answered HTTP ${res.status}${token ? "" : " (unauthenticated -- set GH_TOKEN)"}`);
+    err.httpStatus = res.status;
+    throw err;
+  }
   const body = await res.json();
   const version = parseVersion(String(body.tag_name ?? ""));
   if (!version) throw new Error(`could not read a version from tag_name=${JSON.stringify(body.tag_name)}`);
@@ -244,8 +253,16 @@ async function main() {
         console.log(`  current: matches the latest oam release (${latest.tag})`);
       }
     } catch (err) {
-      // Deliberately not a failure. See the header.
-      console.log(`  staleness not checked: ${err instanceof Error ? err.message : String(err)}`);
+      // Deliberately not a failure. See the header. But only a network failure
+      // (no route, DNS, timeout) is the quiet offline case; an HTTP error answer
+      // means the gate silently did not run, so it prints a WARNING that
+      // release.sh surfaces.
+      const msg = err instanceof Error ? err.message : String(err);
+      if (err && typeof err === "object" && "httpStatus" in err) {
+        console.error(`WARNING: oam floor staleness NOT checked -- ${msg}.`);
+      } else {
+        console.log(`  staleness not checked (network unavailable): ${msg}`);
+      }
     }
   }
 

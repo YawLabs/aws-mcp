@@ -177,16 +177,19 @@ export function nameTemplateProblem(template: string): string | null {
 /**
  * Make an account NAME usable inside a profile name: every character outside
  * the profile charset becomes `-`, runs of `-` collapse, a leading `-`/`=` is
- * trimmed (the profile rule forbids it as the first character), and the result
- * is capped. Unicode names therefore come out as ASCII dashes -- the original
- * name is still reported in tool output, it is just never written to the INI.
+ * trimmed (the profile rule forbids it as the first character), the result is
+ * capped, and trailing `-` is trimmed after the cap ("Prod (EU)" -> "Prod-EU",
+ * not "Prod-EU-", which would put a double dash before the role name). Unicode
+ * names therefore come out as ASCII dashes -- the original name is still
+ * reported in tool output, it is just never written to the INI.
  */
 export function sanitizeAccountName(name: string): string {
   return name
     .replace(/[^A-Za-z0-9_+=,.@:-]/g, "-")
     .replace(/-+/g, "-")
     .replace(/^[-=]+/, "")
-    .slice(0, MAX_PROFILE_NAME);
+    .slice(0, MAX_PROFILE_NAME)
+    .replace(/-+$/, "");
 }
 
 export interface NameInput {
@@ -195,13 +198,30 @@ export interface NameInput {
   roleName: string;
 }
 
+/**
+ * Fill `template` in for one entry. When the result is over the profile-name
+ * limit, the ACCOUNT NAME is shortened to make room -- never the tail of the
+ * whole string, which on the clash template is the `-<accountId>` that keeps
+ * the group's names apart (cutting it would hand two accounts the same name).
+ * A result the name alone cannot shrink under the limit is returned over-long;
+ * the caller decides what to do with it.
+ */
 function expand(template: string, e: NameInput, ssoSession: string): string {
-  return template
-    .replace(/\{accountName\}/g, sanitizeAccountName(e.accountName))
-    .replace(/\{accountId\}/g, e.accountId)
-    .replace(/\{roleName\}/g, e.roleName)
-    .replace(/\{ssoSession\}/g, ssoSession)
-    .slice(0, MAX_PROFILE_NAME);
+  const render = (accountName: string) =>
+    template
+      .replace(/\{accountName\}/g, accountName)
+      .replace(/\{accountId\}/g, e.accountId)
+      .replace(/\{roleName\}/g, e.roleName)
+      .replace(/\{ssoSession\}/g, ssoSession);
+  let name = sanitizeAccountName(e.accountName);
+  let out = render(name);
+  const uses = template.split("{accountName}").length - 1;
+  if (out.length > MAX_PROFILE_NAME && uses > 0) {
+    const cut = Math.ceil((out.length - MAX_PROFILE_NAME) / uses);
+    name = name.slice(0, Math.max(0, name.length - cut)).replace(/-+$/, "");
+    out = render(name);
+  }
+  return out;
 }
 
 /**
@@ -222,7 +242,9 @@ export function deriveProfileNames(entries: readonly NameInput[], template: stri
   const fallback = (e: NameInput) => `${e.accountId}-${e.roleName}`;
   const valid = (n: string) => profileNameProblem(n) === null;
   const first = entries.map((e) => {
-    const n = expand(template, e, ssoSession);
+    // No ID suffix to protect on the first pass, so an over-long result keeps
+    // the historical behavior: cut to the limit.
+    const n = expand(template, e, ssoSession).slice(0, MAX_PROFILE_NAME);
     return valid(n) ? n : fallback(e);
   });
   const counts = new Map<string, number>();
@@ -232,6 +254,9 @@ export function deriveProfileNames(entries: readonly NameInput[], template: stri
     : `${template}-{accountId}`;
   return entries.map((e, i) => {
     if ((counts.get(first[i]) ?? 0) < 2) return first[i];
+    // NOT sliced: a clash name still over the limit after expand shortened the
+    // account name would lose its distinguishing account ID to the cut, so it
+    // is left invalid and takes the (unique) fallback instead.
     const n = expand(clashTemplate, e, ssoSession);
     return valid(n) ? n : fallback(e);
   });

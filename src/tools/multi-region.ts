@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { runAwsCall } from "../aws-cli.js";
+import { runAwsCall, validateNames } from "../aws-cli.js";
 import {
   getProfile,
   invalidProfileMessage,
@@ -312,6 +312,19 @@ export const multiRegionTools: readonly Tool[] = [
           ok: false,
           error: invalidProfileMessage(profile, "Check the 'profile' arg or AWS_PROFILE env var."),
         };
+      }
+
+      // service/operation are batch-wide too, checked once for the same reason
+      // (and to match aws_multi_account, where skipping this costs N real
+      // AssumeRoles first). Same tokenizer and validator runAwsCall uses.
+      // Only for the string shapes the schema guarantees; a direct caller that
+      // omits them falls through to the per-task try/catch, as before.
+      const nameError =
+        typeof i.service === "string" && typeof i.operation === "string"
+          ? validateNames(i.service, i.operation.trim().split(/\s+/).filter(Boolean))
+          : null;
+      if (nameError) {
+        return { ok: false, error: nameError, errorKind: "bad_input" };
       }
 
       // De-dupe regions: a model may accidentally pass us-east-1 twice. We

@@ -71,14 +71,13 @@
  * AWS_* settings) and break.
  *
  * MINIMUM OAM VERSION
- * The floor, bumped to each new oam release. Currently 0.22.0, verified on it:
+ * The floor, bumped to each new oam release. Currently 0.23.1, verified on it:
  * full MCP handshake listing all 30 tools, a local tool call and the aws_script
- * sandbox check (2026-11-29, oam 0.22.0 aarch64-pc-windows-msvc, the installed
+ * sandbox check (2026-12-08, oam 0.23.1 aarch64-pc-windows-msvc, the installed
  * ~/.oam/bin/oam.exe, run as OAM_BIN). It is a FLOOR, not a pin: the
  * launcher runs the newest oam it finds at or above it, and falls back to Node
  * rather than serving on an older one -- which is the point, because an older oam
  * is not what this server is verified on.
- * Only an oam at or above the floor is used; an older one falls back to Node.
  * The floor is not cosmetic: before 0.9.0 `child_process.execFile` ran its
  * arguments through a SHELL, `exec` accepted `timeout` and ignored it,
  * `spawnSync` truncated at `maxBuffer` while reporting success, and
@@ -98,7 +97,7 @@
  */
 
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync, writeSync } from "node:fs";
 import { constants, homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -107,7 +106,7 @@ import { fileURLToPath } from "node:url";
  * The oam release this server is verified on; the launcher never serves below
  * it. See MINIMUM OAM VERSION above.
  */
-const OAM_MIN = [0, 22, 0];
+const OAM_MIN = [0, 23, 1];
 
 /**
  * Bound on each `oam --version` probe. A healthy oam answers in milliseconds;
@@ -260,9 +259,14 @@ function runtimePlan({ mode, hostOam }) {
  * there rather than blocking the write. Loop over the remaining bytes, and if
  * stderr turns out to be unusable give up quietly -- failing to print a
  * diagnostic is not worth crashing a stdio server over.
+ *
+ * On EAGAIN it sleeps a millisecond before retrying (Atomics.wait on a private
+ * buffer: a real synchronous sleep, unlike a hot spin that would burn a core
+ * while starving the very reader it is waiting on). 1000 attempts bounds the
+ * wait at about a second.
  */
+const retrySleep = new Int32Array(new SharedArrayBuffer(4));
 async function errSync(message) {
-  const { writeSync } = await import("node:fs");
   const buf = Buffer.from(message);
   let off = 0;
   for (let attempts = 0; off < buf.length && attempts < 1000; attempts++) {
@@ -270,7 +274,8 @@ async function errSync(message) {
       off += writeSync(2, buf, off, buf.length - off);
     } catch (err) {
       if (err?.code !== "EAGAIN") return;
-      // Pipe is full and the reader has not drained yet -- retry.
+      // Pipe is full and the reader has not drained yet -- wait, then retry.
+      Atomics.wait(retrySleep, 0, 0, 1);
     }
   }
 }
@@ -362,7 +367,7 @@ function chooseOam() {
  * The `oam self-update` advice, for an oam that is by construction below the
  * floor. When the floor was 0.18.0 that also made it older than the first signed
  * release; with the floor past it, a below-floor oam may be a signed 0.18.x, 0.19.x,
- * 0.20.x or 0.21.x, so the ssh-keygen note is scoped to the oam it applies to. An oam that
+ * 0.20.x, 0.21.x, 0.22.x or 0.23.0, so the ssh-keygen note is scoped to the oam it applies to. An oam that
  * predates signing still pipes an installer that verifies the signed release and
  * needs ssh-keygen 8.1 or later to do it (macOS and Linux ship it; on Windows it
  * is the inbox OpenSSH client).
@@ -415,14 +420,23 @@ function remedyFor({ passedOver, overrideMissing, shim, platform = process.platf
  *
  * This scrubs the ENVIRONMENT only. An oam host whose own execArgv carries the
  * flags re-appends them at spawn; nothing a script does can undo that.
+ *
+ * On Windows the key is matched CASE-INSENSITIVELY, as aws_multi_account's
+ * credentialEnv does: environment names are case-insensitive there, so an
+ * inherited `Node_Options` is still read by the child as NODE_OPTIONS, but a
+ * spread copy of the environment keeps each key's own spelling. Every spelling
+ * is folded into one canonical NODE_OPTIONS so no stale duplicate rides along.
  */
-function childEnv(env = process.env, hostOam = process.versions.oam) {
-  if (hostOam === undefined || !env.NODE_OPTIONS) return env;
+function childEnv(env = process.env, hostOam = process.versions.oam, win = process.platform === "win32") {
+  if (hostOam === undefined) return env;
+  const keys = win ? Object.keys(env).filter((k) => k.toUpperCase() === "NODE_OPTIONS") : ["NODE_OPTIONS"];
+  const key = keys.find((k) => env[k]);
+  if (key === undefined) return env;
   // Tokenized as node's ParseNodeOptionsEnvVar does: spaces separate outside
   // double quotes, and a backslash escapes the next character inside them. Each
   // token keeps its raw text, so whatever is kept goes on exactly as written;
   // the unquoted value is what gets matched.
-  const text = env.NODE_OPTIONS;
+  const text = env[key];
   const tokens = [];
   let raw = "";
   let value = "";
@@ -460,6 +474,7 @@ function childEnv(env = process.env, hostOam = process.versions.oam) {
     }
   }
   const next = { ...env };
+  for (const k of keys) delete next[k];
   if (kept.length > 0) next.NODE_OPTIONS = kept.join(" ");
   else delete next.NODE_OPTIONS;
   return next;
@@ -498,9 +513,11 @@ const fallbackFailed = (e) => {
  * on the same stdio.
  */
 async function launchChild(cmd, args, onLaunchFailed) {
-  // THIS process being an oam means one below the floor (a supported oam host
-  // serves in-process), whose `stdio: 'inherit'` does not hand over the fds.
-  // Pipe explicitly there; see ALREADY RUNNING ON OAM.
+  // THIS process being an oam means either one below the floor, whose
+  // `stdio: 'inherit'` does not hand over the fds, or a supported oam told to
+  // hand off by AWS_MCP_RUNTIME=node (see handOffToNode). Pipe explicitly
+  // whenever the host is an oam: required for the first, harmless for the
+  // second. See ALREADY RUNNING ON OAM.
   const piped = process.versions.oam !== undefined;
   let child = null;
   try {
@@ -604,10 +621,30 @@ async function launchChild(cmd, args, onLaunchFailed) {
     if (escalation) clearTimeout(escalation);
     // Mirror the child's fate: a signal death becomes 128+n so callers see a
     // conventional shell exit status rather than a bare 0.
-    if (signal) {
-      process.exit(128 + (constants.signals[signal] ?? 15));
+    const status = signal ? 128 + (constants.signals[signal] ?? 15) : (code ?? 0);
+    process.exitCode = status;
+    // Not process.exit() on the spot: piped, the child's last stdout bytes may
+    // still be queued in process.stdout (async on a pipe), and exiting drops
+    // them -- the host loses the final JSON-RPC response. Exit once both of
+    // our streams have handed everything to the OS. A zero-length write queues
+    // behind whatever is pending, so its callback is the flush point (it also
+    // fires, with an error, on a stream already broken by EPIPE). The exit
+    // stays explicit rather than left to the event loop because a piped stdin
+    // is still being read into a child that is gone and would keep this
+    // process alive. The backstop timer covers a reader that never drains; it
+    // is unref'd, so it never holds the process open by itself.
+    let pending = 0;
+    const flushed = () => {
+      if (--pending === 0) process.exit(status);
+    };
+    for (const stream of [process.stdout, process.stderr]) {
+      if (stream.writableLength > 0 && !stream.destroyed) {
+        pending++;
+        stream.write("", flushed);
+      }
     }
-    process.exit(code ?? 0);
+    if (pending === 0) process.exit(status);
+    setTimeout(() => process.exit(status), 5000).unref();
   });
 }
 
@@ -655,7 +692,7 @@ const hostOam = process.versions.oam;
 const plan = runtimePlan({ mode, hostOam });
 
 if (plan === "in-process") {
-  await runInProcess();
+  await runInProcess().catch(fallbackFailed);
 } else if (plan === "handoff-node") {
   const belowFloor = !atLeast(parseVersion(hostOam), OAM_MIN);
   await handOffToNode(belowFloor ? `this process is oam ${hostOam}, older than ${OAM_MIN.join(".")}` : "");

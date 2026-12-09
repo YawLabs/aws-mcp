@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { readSsoAccessToken } from "./sso-token.js";
+import { OVERALL_DEADLINE_MS } from "./sso-discovery.js";
+import { ACCESS_TOKEN_MIN_REMAINING_MS, readSsoAccessToken } from "./sso-token.js";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const START = "https://acme.awsapps.com/start";
@@ -57,6 +58,32 @@ describe("readSsoAccessToken", () => {
       expiresAt: new Date(Date.now() + 30_000).toISOString(),
     });
     assert.equal(readSsoAccessToken({ ssoSession: "acme", startUrl: START }, dir), null, "30 s left is too little");
+    put(`${sha1("acme")}.json`, {
+      startUrl: START,
+      accessToken: "x",
+      expiresAt: new Date(Date.now() + 150_000).toISOString(),
+    });
+    assert.equal(
+      readSsoAccessToken({ ssoSession: "acme", startUrl: START }, dir),
+      null,
+      "150 s left would not outlive a 120 s discovery run",
+    );
+    put(`${sha1("acme")}.json`, {
+      startUrl: START,
+      accessToken: "x",
+      expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+    });
+    assert.equal(readSsoAccessToken({ ssoSession: "acme", startUrl: START }, dir)?.accessToken, "x");
+  });
+
+  it("requires more token life than the discovery deadline can consume", () => {
+    // A token handed out with less life than listAssignments' whole-call budget
+    // can expire mid-fan-out: list-accounts succeeds, later list-account-roles
+    // calls fail Unauthorized, and the caller gets a half-list.
+    assert.ok(
+      ACCESS_TOKEN_MIN_REMAINING_MS >= OVERALL_DEADLINE_MS + 30_000,
+      `floor ${ACCESS_TOKEN_MIN_REMAINING_MS} ms vs discovery deadline ${OVERALL_DEADLINE_MS} ms`,
+    );
   });
 
   it("skips an oversize file", () => {

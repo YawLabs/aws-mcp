@@ -116,6 +116,33 @@ describe("resolveTime", () => {
   it("accepts a date-only value as UTC midnight (unambiguous, so no offset needed)", () => {
     assert.equal(resolveTime("2026-05-16", NOW)?.toISOString(), "2026-05-16T00:00:00.000Z");
   });
+
+  it("rejects impossible calendar dates instead of letting Date roll them over", () => {
+    // V8 reads '2026-02-30' as March 2 and 'T24:00:00Z' as the next midnight,
+    // so a typo silently moved the window.
+    for (const bad of [
+      "2026-02-30",
+      "2026-02-31T10:00:00Z",
+      "2026-02-29",
+      "2026-04-31",
+      "2026-13-01",
+      "2026-00-10",
+      "2026-05-00",
+      "2026-05-16T24:00:00Z",
+      "2026-05-16T23:60:00Z",
+      "2026-05-16T23:59:60Z",
+      "2026-05-16T10:00:00+24:00",
+    ]) {
+      assert.equal(resolveTime(bad, NOW), null, `expected impossible '${bad}' to be rejected`);
+    }
+  });
+
+  it("accepts Feb 29 in a leap year and the last second of a day", () => {
+    assert.equal(resolveTime("2024-02-29", NOW)?.toISOString(), "2024-02-29T00:00:00.000Z");
+    assert.equal(resolveTime("2000-02-29T12:00:00Z", NOW)?.toISOString(), "2000-02-29T12:00:00.000Z");
+    assert.equal(resolveTime("2026-05-16T23:59:59.999Z", NOW)?.toISOString(), "2026-05-16T23:59:59.999Z");
+    assert.equal(resolveTime("2026-04-30T00:00:00-04:00", NOW)?.toISOString(), "2026-04-30T04:00:00.000Z");
+  });
 });
 
 describe("pickAutoPeriodSeconds", () => {
@@ -399,6 +426,23 @@ describe("aws_metrics_query handler validation", () => {
     }
   });
 
+  it("rejects a range statistic whose lower bound is not below its upper bound", async () => {
+    for (const stat of ["TM(90%:10%)", "TM(50%:50%)", "PR(300:10)", "wm(1000:150)"]) {
+      const r = await tool.handler({
+        queries: [{ id: "x", namespace: "AWS/EC2", metricName: "CPUUtilization", statistic: stat }],
+      } as never);
+      assert.equal(r.ok, false, `expected stat '${stat}' to be rejected`);
+      assert.match(r.error ?? "", /invalid statistic/);
+      assert.match(r.error ?? "", /lower bound .* must be less than the upper bound/);
+    }
+    // Mixed kinds (percent vs absolute) cannot be ordered locally and pass.
+    process.env.AWS_MCP_FAKE_SCENARIO = "metrics_empty";
+    const mixed = await tool.handler({
+      queries: [{ id: "x", namespace: "AWS/EC2", metricName: "CPUUtilization", statistic: "TM(90%:10)" }],
+    } as never);
+    assert.equal(mixed.ok, true, mixed.error);
+  });
+
   it("accepts the documented range forms and keeps their upper-case prefix", () => {
     const stats = ["TM(10%:90%)", "TM(:95%)", "wm(150:1000)", "PR(:300)", "PR(10:200)", "tc(5%:)", "TS(80%:)"];
     const built = buildMetricDataQueries(
@@ -638,17 +682,38 @@ describe("aws_metrics_query handler validation", () => {
     assert.match(r.error ?? "", /Invalid startTime '20000000w'/);
   });
 
-  it("rejects an explicit period+range that would exceed CloudWatch's datapoint cap", async () => {
-    // 71 days at period=60s -> ceil(6,134,400 / 60) = 102,240 datapoints,
-    // over the ~100,800 per-request ceiling.
-    const r = await tool.handler({
+  it("passes an over-cap request through with maxDataPoints UNSET -- CloudWatch pages it", async () => {
+    // 71 days at period=60s -> ceil(6,134,400 / 60) = 102,240 datapoints, over
+    // the ~100,800 page ceiling. Unset maxDataPoints IS that ceiling (CloudWatch's
+    // default), so this must behave exactly like maxDataPoints: 100800 below --
+    // paged, not rejected. It used to be rejected while the explicit 100800 ran.
+    process.env.AWS_MCP_FAKE_SCENARIO = "metrics_empty";
+    const unset = await tool.handler({
       queries: [{ id: "cpu", namespace: "AWS/EC2", metricName: "CPUUtilization", period: 60 }],
       startTime: "2026-01-01T00:00:00Z",
       endTime: "2026-03-13T00:00:00Z",
     } as never);
+    assert.equal(unset.ok, true, unset.error);
+    const explicit = await tool.handler({
+      queries: [{ id: "cpu", namespace: "AWS/EC2", metricName: "CPUUtilization", period: 60 }],
+      startTime: "2026-01-01T00:00:00Z",
+      endTime: "2026-03-13T00:00:00Z",
+      maxDataPoints: 100_800,
+    } as never);
+    assert.equal(explicit.ok, true, explicit.error);
+  });
+
+  it("rejects an explicit period+range over the cap when maxDataPoints is above the ceiling", async () => {
+    const r = await tool.handler({
+      queries: [{ id: "cpu", namespace: "AWS/EC2", metricName: "CPUUtilization", period: 60 }],
+      startTime: "2026-01-01T00:00:00Z",
+      endTime: "2026-03-13T00:00:00Z",
+      maxDataPoints: 200_000,
+    } as never);
     assert.equal(r.ok, false);
     assert.match(r.error ?? "", /exceeding CloudWatch's per-request cap/);
-    assert.match(r.error ?? "", /Widen the period, narrow the time range/);
+    assert.match(r.error ?? "", /Widen the period or narrow the time range/);
+    assert.match(r.error ?? "", /lower it to at most 100800, or omit it/);
   });
 
   it("accepts an over-cap query when maxDataPoints bounds the response", async () => {
@@ -728,12 +793,11 @@ describe("aws_metrics_query handler validation", () => {
     assert.match(r.error ?? "", /positive multiple of 60/);
   });
 
-  it("rejects a batch whose datapoints only exceed the cap in AGGREGATE", async () => {
+  it("rejects a batch whose datapoints only exceed the cap in AGGREGATE (maxDataPoints above it)", async () => {
     // CloudWatch's ~100,800 ceiling is per REQUEST, not per query. 100 queries
     // at 60s over 7 days is 10,080 points each -- every one passes on its own,
-    // and together they are 1,008,000. The per-query-only check passed this
-    // locally and let CloudWatch bounce it with the vaguer error the check
-    // exists to prevent.
+    // and together they are 1,008,000. With maxDataPoints above the ceiling the
+    // response is unbounded, so the aggregate arm must catch it.
     const queries = Array.from({ length: 100 }, (_, n) => ({
       id: `q${n}`,
       namespace: "AWS/EC2",
@@ -744,13 +808,14 @@ describe("aws_metrics_query handler validation", () => {
       queries,
       startTime: "2026-01-01T00:00:00Z",
       endTime: "2026-01-08T00:00:00Z",
+      maxDataPoints: 500_000,
     } as never);
     assert.equal(r.ok, false);
     assert.match(r.error ?? "", /These 100 queries would request 1008000 datapoints/);
     assert.match(r.error ?? "", /applies to the whole request, not to each query/);
   });
 
-  it("rejects an AUTO-PICKED period that exceeds the cap on a very wide range", async () => {
+  it("rejects an AUTO-PICKED period that exceeds the cap on a very wide range (maxDataPoints above it)", async () => {
     // The auto-pick was documented as 'capped safe by construction'. It floors
     // at 3600s, so a range past ~11.5 years crosses the cap with no explicit
     // period anywhere in the input.
@@ -758,6 +823,7 @@ describe("aws_metrics_query handler validation", () => {
       queries: [{ id: "cpu", namespace: "AWS/EC2", metricName: "CPUUtilization" }],
       startTime: "2001-01-01T00:00:00Z",
       endTime: "2026-01-01T00:00:00Z",
+      maxDataPoints: 500_000,
     } as never);
     assert.equal(r.ok, false);
     assert.match(r.error ?? "", /the auto-picked period 3600s/);
@@ -767,7 +833,8 @@ describe("aws_metrics_query handler validation", () => {
   it("does not count returnData:false queries against the cap", async () => {
     // They compute an intermediate value for an expression without returning a
     // series, so they cost nothing against the response cap. Same 100 x 10,080
-    // shape as the aggregate-rejection case above, which must therefore run.
+    // shape (and above-ceiling maxDataPoints) as the aggregate-rejection case
+    // above, which must therefore run.
     process.env.AWS_MCP_FAKE_SCENARIO = "metrics_empty";
     const queries = Array.from({ length: 100 }, (_, n) => ({
       id: `q${n}`,
@@ -780,6 +847,7 @@ describe("aws_metrics_query handler validation", () => {
       queries,
       startTime: "2026-01-01T00:00:00Z",
       endTime: "2026-01-08T00:00:00Z",
+      maxDataPoints: 500_000,
     } as never);
     assert.equal(r.ok, true);
   });
@@ -787,13 +855,15 @@ describe("aws_metrics_query handler validation", () => {
   it("accepts an estimate of EXACTLY the datapoint cap and rejects one point more", async () => {
     // Every other cap case clears the ceiling by thousands of points, so an
     // off-by-one in the comparison (`>=` instead of `>`) survives them all.
-    // The check is `estimate > 100800`, so exactly 100,800 must run.
+    // The check is `estimate > 100800`, so exactly 100,800 must run. Only a
+    // maxDataPoints above the ceiling leaves the estimate unclamped.
     // 70 days at period=60s -> 6,048,000s / 60 = 100,800 exactly.
     process.env.AWS_MCP_FAKE_SCENARIO = "metrics_empty";
     const atCap = await tool.handler({
       queries: [{ id: "cpu", namespace: "AWS/EC2", metricName: "CPUUtilization", period: 60 }],
       startTime: "2026-01-01T00:00:00Z",
       endTime: "2026-03-12T00:00:00Z",
+      maxDataPoints: 500_000,
     } as never);
     assert.equal(atCap.ok, true, `exactly 100800 datapoints is AT the cap, not over it: ${atCap.error ?? ""}`);
 
@@ -802,6 +872,7 @@ describe("aws_metrics_query handler validation", () => {
       queries: [{ id: "cpu", namespace: "AWS/EC2", metricName: "CPUUtilization", period: 60 }],
       startTime: "2026-01-01T00:00:00Z",
       endTime: "2026-03-12T00:01:00Z",
+      maxDataPoints: 500_000,
     } as never);
     assert.equal(overCap.ok, false);
     assert.match(overCap.error ?? "", /would request 100801 datapoints/);
@@ -813,7 +884,7 @@ describe("aws_metrics_query handler validation", () => {
     // Both arms of the boundary matter: 100,800 clamps the estimate down TO the
     // ceiling (allowed -- CloudWatch pages at that size), 100,801 clamps to one
     // point ABOVE it and bounds nothing CloudWatch will honour.
-    // Same 71-day / 60s shape as the rejection case above: 102,240 estimated.
+    // Same 71-day / 60s shape as the cases above: 102,240 estimated.
     process.env.AWS_MCP_FAKE_SCENARIO = "metrics_empty";
     const bounded = await tool.handler({
       queries: [{ id: "cpu", namespace: "AWS/EC2", metricName: "CPUUtilization", period: 60 }],

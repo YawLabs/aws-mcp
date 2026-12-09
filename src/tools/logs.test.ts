@@ -1143,6 +1143,66 @@ describe("pollQueryUntilTerminal", () => {
     assert.match(r.error ?? "", /7 days/, "the resume hint must survive onto the budget arm");
   });
 
+  it("forwards the cancel signal to every poll call", async () => {
+    const controller = new AbortController();
+    const { call, calls } = scriptedCaller(["Running", "Complete"]);
+    await pollQueryUntilTerminal(
+      {
+        queryId: "q1",
+        pollIntervalMs: 10,
+        maxWaitMs: 60_000,
+        ctx: { reportProgress: () => {}, signal: controller.signal },
+      },
+      call,
+      async () => {},
+    );
+    assert.equal(calls.length, 2);
+    for (const c of calls) assert.equal(c.signal, controller.signal);
+  });
+
+  it("clamps each poll's timeoutMs to the remaining maxWaitMs budget", async () => {
+    // A 60s per-call timeout (explicit, or runAwsCall's default when unset) let
+    // one poll run a minute past a 5s budget.
+    for (const timeoutMs of [60_000, undefined]) {
+      const { call, calls } = scriptedCaller(["Complete"]);
+      await pollQueryUntilTerminal(
+        { queryId: "q1", pollIntervalMs: 10, maxWaitMs: 5_000, ...(timeoutMs ? { timeoutMs } : {}) },
+        call,
+        async () => {},
+      );
+      const t = calls[0].timeoutMs;
+      assert.ok(typeof t === "number" && t <= 5_000 && t > 0, `timeoutMs ${String(timeoutMs)} -> ${String(t)}`);
+    }
+    // A caller timeout already inside the budget is left alone.
+    const { call, calls } = scriptedCaller(["Complete"]);
+    await pollQueryUntilTerminal(
+      { queryId: "q1", pollIntervalMs: 10, maxWaitMs: 60_000, timeoutMs: 2_000 },
+      call,
+      async () => {},
+    );
+    assert.equal(calls[0].timeoutMs, 2_000);
+  });
+
+  it("names the profile/region overrides in the resume hint", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const r = await pollQueryUntilTerminal(
+      {
+        queryId: "q-ovr",
+        profile: "prod",
+        region: "eu-west-1",
+        pollIntervalMs: 10,
+        maxWaitMs: 60_000,
+        ctx: { reportProgress: () => {}, signal: controller.signal },
+      },
+      async () => {
+        throw new Error("must not be called");
+      },
+      async () => {},
+    );
+    assert.match(r.error ?? "", /params=\{queryId: 'q-ovr'\}, profile='prod', region='eu-west-1'/);
+  });
+
   it("makes ZERO AWS calls when the signal is already aborted", async () => {
     const controller = new AbortController();
     controller.abort();

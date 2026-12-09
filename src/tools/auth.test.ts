@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { _resetSession, setProfile } from "../session.js";
-import { _clearSessions, findActiveSessionByProfile, startSsoLogin } from "../sso.js";
+import { _clearSessions, _hasSession, findActiveSessionByProfile, startSsoLogin } from "../sso.js";
 import {
   _resetStartSsoLoginImpl,
   _resetUnparseableExpiryDedupe,
@@ -522,9 +522,15 @@ describe("aws_login_start handler — reuse vs fresh-spawn (auth.ts:195-236)", (
 
     assert.equal(findActiveSessionByProfile("fresh-fail-prof"), null, "precondition: no in-flight session");
 
-    const r = (await startTool.handler({ profile: "fresh-fail-prof" })) as { ok: boolean; error?: string };
+    const r = (await startTool.handler({ profile: "fresh-fail-prof" })) as {
+      ok: boolean;
+      error?: string;
+      errorKind?: string;
+    };
     assert.equal(r.ok, false);
     assert.match(r.error ?? "", /Timed out|exited before printing/);
+    // Classified now: a start failure carries the kind startSsoLogin assigned.
+    assert.ok(r.errorKind === "timeout" || r.errorKind === "nonzero_exit", `errorKind ${r.errorKind}`);
   });
 });
 
@@ -751,6 +757,63 @@ describe("aws_login_complete handler (auth.ts:294-328)", () => {
     };
     assert.equal(r.ok, true);
     assert.equal(r.data?.ssoToken?.startUrl, startUrl);
+  });
+
+  it("a client cancel ends the wait with errorKind 'cancelled' and leaves the login claimable", async () => {
+    // happy_hold never exits on its own, so only the abort can settle this.
+    const sessionId = await seedSession("cancel-prof", "happy_hold");
+    const ac = new AbortController();
+    const pending = completeTool.handler({ sessionId }, { reportProgress: () => {}, signal: ac.signal }) as Promise<{
+      ok: boolean;
+      error?: string;
+      errorKind?: string;
+    }>;
+    ac.abort();
+    const r = await pending;
+    assert.equal(r.ok, false);
+    assert.equal(r.errorKind, "cancelled");
+    assert.match(r.error ?? "", /still running/);
+    assert.equal(_hasSession(sessionId), true, "the cancelled wait must not claim the session");
+    assert.ok(findActiveSessionByProfile("cancel-prof"), "the login itself must not be killed");
+
+    // An already-aborted signal settles at once, the same way.
+    const again = (await completeTool.handler({ sessionId }, { reportProgress: () => {}, signal: ac.signal })) as {
+      errorKind?: string;
+    };
+    assert.equal(again.errorKind, "cancelled");
+    assert.equal(_hasSession(sessionId), true);
+  });
+
+  it("aws_whoami reports the SSO token of a source_profile chain, and none for a non-SSO profile", async () => {
+    const whoamiTool = authTools.find((t) => t.name === "aws_whoami");
+    if (!whoamiTool) throw new Error("aws_whoami not registered");
+    const baseUrl = "https://chain-base.awsapps.com/start";
+    const dir = join(homeDir, ".aws");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "config"),
+      `[profile base]\nsso_start_url = ${baseUrl}\nsso_region = us-east-1\n` +
+        "[profile top]\nrole_arn = arn:aws:iam::222222222222:role/Top\nsource_profile = base\n" +
+        "[profile keys]\naws_access_key_id = AKIAEXAMPLE\n",
+    );
+    writeCachedToken(baseUrl);
+    // Another org's token, later-expiring: an unfiltered lookup would pick it.
+    writeFileSync(
+      join(dir, "sso", "cache", "other.json"),
+      JSON.stringify({
+        accessToken: "other",
+        expiresAt: new Date(Date.now() + 20 * 3600_000).toISOString(),
+        startUrl: "https://other-org.awsapps.com/start",
+      }),
+    );
+    process.env.AWS_MCP_FAKE_SCENARIO = "sts_caller_identity_success";
+    type WhoAmI = { ok: boolean; data?: { ssoToken?: { startUrl?: string } | null } };
+    const chained = (await whoamiTool.handler({ profile: "top", region: "us-east-1" })) as WhoAmI;
+    assert.equal(chained.ok, true);
+    assert.equal(chained.data?.ssoToken?.startUrl, baseUrl);
+    const keys = (await whoamiTool.handler({ profile: "keys", region: "us-east-1" })) as WhoAmI;
+    assert.equal(keys.ok, true);
+    assert.equal(keys.data?.ssoToken, null, "a non-SSO profile must not be shown another org's token");
   });
 
   it("verifies against the profile the login was started for when only sessionId is passed", async () => {
@@ -980,6 +1043,58 @@ describe("aws_refresh_if_expiring_soon handler (auth.ts:350-407)", () => {
     assert.equal(r.data?.reused, undefined, "fresh spawn must not carry the reuse marker");
     assert.ok(r.data?.sessionId, "fresh spawn returns a sessionId");
     assert.match(r.data?.reason ?? "", /^Token has \d+ min left \(threshold 10\)\.$/);
+  });
+
+  it("follows source_profile: a chained assume-role profile reads its SSO base's token", async () => {
+    const baseUrl = "https://refresh-chain.awsapps.com/start";
+    const dir = join(homeDir, ".aws");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "config"),
+      `[profile base]\nsso_start_url = ${baseUrl}\nsso_region = us-east-1\n` +
+        "[profile top]\nrole_arn = arn:aws:iam::222222222222:role/Top\nsource_profile = base\n",
+    );
+    const expiresAt = writeCachedToken(baseUrl, 8 * 3600_000);
+    writeFileSync(
+      join(dir, "sso", "cache", "other.json"),
+      JSON.stringify({
+        accessToken: "other",
+        expiresAt: new Date(Date.now() + 20 * 3600_000).toISOString(),
+        startUrl: "https://other-org.awsapps.com/start",
+      }),
+    );
+    const r = (await refreshTool.handler({ profile: "top" })) as {
+      ok: boolean;
+      data?: { status?: string; expiresAt?: string };
+    };
+    assert.equal(r.ok, true);
+    assert.equal(r.data?.status, "ok");
+    assert.equal(r.data?.expiresAt, expiresAt, "the base profile's token, not the other org's");
+  });
+
+  it("a non-SSO profile (or a source_profile cycle) is reported, with no token read and no login spawned", async () => {
+    const dir = join(homeDir, ".aws");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "config"),
+      "[profile keys]\naws_access_key_id = AKIAEXAMPLE\n" +
+        "[profile loop-a]\nrole_arn = arn:aws:iam::111111111111:role/A\nsource_profile = loop-b\n" +
+        "[profile loop-b]\nrole_arn = arn:aws:iam::222222222222:role/B\nsource_profile = loop-a\n",
+    );
+    // A far-future token for some other org: the old fallback reported it as "ok".
+    writeCachedToken("https://other-org.awsapps.com/start", 8 * 3600_000);
+    let spawned = 0;
+    _setStartSsoLoginImpl((profile) => {
+      spawned++;
+      return startSsoLogin(profile, fakeOpts("happy"));
+    });
+    for (const profile of ["keys", "loop-a", "missing"]) {
+      const r = (await refreshTool.handler({ profile })) as { ok: boolean; error?: string; errorKind?: string };
+      assert.equal(r.ok, false, profile);
+      assert.equal(r.errorKind, "bad_input", profile);
+      assert.match(r.error ?? "", /not SSO-backed/, profile);
+    }
+    assert.equal(spawned, 0, "no aws sso login may be spawned for a non-SSO profile");
   });
 });
 

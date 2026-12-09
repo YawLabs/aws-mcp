@@ -25,19 +25,8 @@ function resolveTargetProfile(input: { targetProfile?: string; sessionName: stri
   return input.sessionName.startsWith("mcp-") ? input.sessionName : `mcp-${input.sessionName}`;
 }
 
-/**
- * Where to write the assumed-role profile.
- *
- * botocore resolves the shared credentials file from AWS_SHARED_CREDENTIALS_FILE
- * (expanding a leading `~`) before falling back to ~/.aws/credentials. Honoring
- * it here keeps our write and the CLI's later read pointed at the same file: a
- * user who had it set was previously handed a profile written where the CLI
- * never looks, so the returned hint named a profile that did not exist from the
- * CLI's point of view. It is also the remedy the EACCES message below suggests
- * -- ignoring the variable made that advice a no-op. Resolution lives in
- * aws-paths.ts, shared with every other in-process read of the AWS files.
- */
-const resolveCredentialsPath = resolveAwsCredentialsPath;
+/** The role-ARN shape, shared by the input schema and the handler's re-check. */
+const ROLE_ARN_RE = /^arn:aws[a-z-]*:iam::[0-9]{12}:role\/.+$/;
 
 /**
  * The raw diagnostic to quote after "Underlying error:" when this tool
@@ -263,7 +252,11 @@ export async function assumeRoleCredentials(opts: {
   if (!creds?.AccessKeyId || !creds.SecretAccessKey || !creds.SessionToken) {
     return {
       ok: false,
-      failure: { ok: false, error: "STS AssumeRole succeeded but returned incomplete credentials." },
+      failure: {
+        ok: false,
+        errorKind: "bad_output",
+        error: "STS AssumeRole succeeded but returned incomplete credentials.",
+      },
     };
   }
 
@@ -301,10 +294,7 @@ export const assumeTools: readonly Tool[] = [
     inputSchema: z.object({
       roleArn: z
         .string()
-        .regex(
-          /^arn:aws[a-z-]*:iam::[0-9]{12}:role\/.+$/,
-          "roleArn must match arn:aws[partition]:iam::<12-digit-account>:role/<name>",
-        )
+        .regex(ROLE_ARN_RE, "roleArn must match arn:aws[partition]:iam::<12-digit-account>:role/<name>")
         .describe("Target role ARN, e.g. 'arn:aws:iam::123456789012:role/CrossAccountAdmin'."),
       sessionName: z
         .string()
@@ -362,6 +352,7 @@ export const assumeTools: readonly Tool[] = [
       if (!isValidProfileName(sourceProfile)) {
         return {
           ok: false,
+          errorKind: "bad_input",
           error: invalidProfileMessage(
             sourceProfile,
             "Check the 'sourceProfile' arg or AWS_PROFILE env var.",
@@ -379,6 +370,7 @@ export const assumeTools: readonly Tool[] = [
       if (!isValidProfileName(targetProfile)) {
         return {
           ok: false,
+          errorKind: "bad_input",
           error: invalidProfileMessage(
             targetProfile,
             "Pick a different targetProfile or sessionName.",
@@ -390,13 +382,11 @@ export const assumeTools: readonly Tool[] = [
       // bad inputs, but the handler re-validates so that callers bypassing
       // schema parsing (e.g. direct handler calls in tests or internal callers)
       // get a clear error instead of a confusing CLI failure. Mirrors the
-      // isValidProfileName checks above. The regex is the same pattern used in
-      // the schema; keeping it in one place as a named constant would require
-      // exporting it -- duplicating a 30-char literal is the lower-friction
-      // choice given the "no new exports for trivial helpers" convention here.
-      if (!/^arn:aws[a-z-]*:iam::[0-9]{12}:role\/.+$/.test(i.roleArn)) {
+      // isValidProfileName checks above, with the same ROLE_ARN_RE the schema uses.
+      if (!ROLE_ARN_RE.test(i.roleArn)) {
         return {
           ok: false,
+          errorKind: "bad_input",
           error: `Invalid roleArn '${i.roleArn}'. Must match arn:aws[partition]:iam::<12-digit-account>:role/<name>, e.g. 'arn:aws:iam::123456789012:role/CrossAccountAdmin'.`,
         };
       }
@@ -406,10 +396,16 @@ export const assumeTools: readonly Tool[] = [
       // sts:AssumeRole would mint (and log in CloudTrail, and maybe MFA- or
       // SAML-prompt for) a session that is then thrown away. The private-mode
       // check needs the file itself, so it stays inside upsertProfile below.
-      const credentialsPath = resolveCredentialsPath();
+      //
+      // botocore resolves the file from AWS_SHARED_CREDENTIALS_FILE (expanding
+      // a leading `~`) before ~/.aws/credentials; honoring it keeps this write
+      // and the CLI's later read on the same file. Shared resolution lives in
+      // aws-paths.ts.
+      const credentialsPath = resolveAwsCredentialsPath();
       if (credentialsPath === "") {
         return {
           ok: false,
+          errorKind: "bad_input",
           error:
             "AWS_SHARED_CREDENTIALS_FILE is set to an empty value, so there is no credentials file to write the assumed-role profile to. Unset it to use ~/.aws/credentials, or point it at a file.",
         };
@@ -473,6 +469,7 @@ export const assumeTools: readonly Tool[] = [
             : "Check directory permissions, or set AWS_SHARED_CREDENTIALS_FILE to a writable path.";
           return {
             ok: false,
+            errorKind: "unexpected",
             error: `Cannot write ${credentialsPath} (permission denied). ${hint}`,
           };
         }

@@ -803,6 +803,48 @@ describe("IAM Identity Center bootstrap (fake-aws)", () => {
     }
   });
 
+  it("aborts the write when a login for the sso-session starts while discovery runs", async () => {
+    seedSession();
+    const before = readFileSync(configPath, "utf-8");
+    // A gate in front of the fake: list-account-roles calls announce themselves
+    // and then wait for `gate` to exist, so the login below provably registers
+    // AFTER generate's pre-discovery check and BEFORE its locked write.
+    const gate = join(home, "roles-gate");
+    const ready = join(home, "roles-ready");
+    const wrapper = join(home, "gated-fake.mjs");
+    writeFileSync(
+      wrapper,
+      [
+        'import { existsSync, writeFileSync } from "node:fs";',
+        'import { pathToFileURL } from "node:url";',
+        "const [fake, gate, ready, ...rest] = process.argv.slice(2);",
+        "process.argv = [process.argv[0], fake, ...rest];",
+        'if (rest.includes("list-account-roles")) {',
+        '  writeFileSync(ready, "1");',
+        "  while (!existsSync(gate)) await new Promise((r) => setTimeout(r, 20));",
+        "}",
+        "await import(pathToFileURL(fake).href);",
+        "",
+      ].join("\n"),
+    );
+    process.env.AWS_MCP_TEST_AWS_PREFIX_ARGS = JSON.stringify([wrapper, FAKE_AWS, gate, ready]);
+    const pending = call("aws_sso_generate_profiles", { ssoSession: "acme" });
+    await waitUntil(() => existsSync(ready), "a list-account-roles call to be gated", 20_000);
+    process.env.AWS_MCP_FAKE_RELEASE_FILE = join(home, "never");
+    try {
+      const start = await call("aws_login_start", { ssoSession: "acme" });
+      assert.equal(start.ok, true, start.error ?? "");
+    } finally {
+      delete process.env.AWS_MCP_FAKE_RELEASE_FILE;
+      writeFileSync(gate, "go");
+    }
+    const r = await pending;
+    assert.equal(r.ok, false);
+    assert.equal(r.errorKind, "bad_input");
+    assert.match(r.error ?? "", /login for sso-session 'acme' started while profiles were being discovered/);
+    assert.equal(readFileSync(configPath, "utf-8"), before, "nothing may be written");
+  });
+
   it("expired token -> sso_expired; a fresh login then lets generate succeed", async () => {
     seedSession({ expiresAt: new Date(Date.now() - 60_000).toISOString() });
     const stale = await call("aws_sso_generate_profiles", { ssoSession: "acme" });

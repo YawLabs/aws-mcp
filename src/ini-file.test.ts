@@ -18,6 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import {
+  decodeUtf8Strict,
   iniValueProblem,
   type ManagedSectionSpec,
   normalizeHeaderName,
@@ -197,6 +198,56 @@ describe("planConfigUpserts", () => {
   });
 });
 
+describe("planConfigUpserts -- configparser fidelity", () => {
+  const managed = (header: string, delim: string) =>
+    `[${header}]\n${MANAGED_MARKER}\nsso_session${delim}acme\nsso_account_id${delim}111111111111\nsso_role_name${delim}Admin\nregion${delim}us-east-1\n`;
+
+  it("reads `key: value` lines as keys, so nothing is appended twice", () => {
+    const text = managed("profile prod-Admin", ": ");
+    assert.equal(readSections(text)[0].values.get("sso_account_id"), "111111111111");
+    const r = planConfigUpserts(text, [PROD]);
+    assert.deepEqual(r.outcomes, ["unchanged"]);
+    assert.equal(r.text, text);
+  });
+
+  it("rewrites a changed `key: value` line in place", () => {
+    const text = managed("profile prod-Admin", ":").replace("sso_role_name:Admin", "sso_role_name:Old");
+    const r = planConfigUpserts(text, [PROD]);
+    assert.deepEqual(r.outcomes, ["updated"]);
+    assert.equal(r.text.match(/^sso_role_name/gm)?.length, 1);
+    assert.match(r.text, /^sso_role_name = Admin$/m);
+  });
+
+  it("prefers the exact header over a trimmed match that comes first", () => {
+    // `[ profile prod-Admin ]` is a different section to configparser (it does
+    // not trim), and here it is the user's, unmanaged. The exact header is ours.
+    const spaced = "[ profile prod-Admin ]\nsso_account_id = 999999999999\n\n";
+    const text = spaced + managed("profile prod-Admin", " = ").replace("sso_role_name = Admin", "sso_role_name = Old");
+    const r = planConfigUpserts(text, [PROD]);
+    assert.deepEqual(r.outcomes, ["updated"]);
+    assert.ok(r.text.startsWith(spaced), "the spaced section is untouched");
+    assert.match(r.text, /^sso_role_name = Admin$/m);
+  });
+
+  it("still falls back to the trimmed match when no exact header exists", () => {
+    const text = managed(" profile prod-Admin ", " = ");
+    assert.deepEqual(planConfigUpserts(text, [PROD]).outcomes, ["unchanged"]);
+  });
+});
+
+describe("decodeUtf8Strict", () => {
+  it("keeps a leading BOM as U+FEFF", () => {
+    assert.equal(decodeUtf8Strict(Buffer.from("\uFEFF[default]\n", "utf-8"), "f"), "\uFEFF[default]\n");
+  });
+
+  it("throws, naming the file, on invalid UTF-8", () => {
+    assert.throws(
+      () => decodeUtf8Strict(Buffer.from([0x5b, 0x61, 0xe9, 0x5d]), "/x/config"),
+      /\/x\/config.*not valid UTF-8/,
+    );
+  });
+});
+
 describe("iniValueProblem", () => {
   const rejects = ["", "a\nb", "a\rb", "a\0b", "a\tb", "x]", "[x", " lead", "trail ", "#c", ";c", "x".repeat(513)];
   for (const v of rejects) {
@@ -223,6 +274,32 @@ describe("withLockedAtomicWrite", () => {
   });
 
   const append = (spec: ManagedSectionSpec) => (text: string) => planConfigUpserts(text, [spec]).text;
+
+  it("refuses to rewrite a file that is not valid UTF-8, leaving its bytes alone", async () => {
+    // A cp1252 `\u00e9` (0xE9) in a comment. A lossy decode would publish U+FFFD
+    // over it for good.
+    const original = Buffer.concat([
+      Buffer.from("# caf"),
+      Buffer.from([0xe9]),
+      Buffer.from("\n[default]\nregion = us-east-1\n"),
+    ]);
+    writeFileSync(path, original);
+    await assert.rejects(withLockedAtomicWrite(path, append(PROD), { requirePrivate: false }), (err: Error) => {
+      assert.ok(err.message.includes(path), err.message);
+      assert.match(err.message, /not valid UTF-8/);
+      return true;
+    });
+    assert.deepEqual(readFileSync(path), original);
+    assert.deepEqual(readdirSync(dir), ["config"], "no lock or tmp file stranded");
+  });
+
+  it("keeps a UTF-8 BOM through a rewrite", async () => {
+    writeFileSync(path, "\uFEFF[default]\nregion = us-east-1\n");
+    await withLockedAtomicWrite(path, append(PROD), { requirePrivate: false });
+    const bytes = readFileSync(path);
+    assert.deepEqual([...bytes.subarray(0, 4)], [0xef, 0xbb, 0xbf, 0x5b], "exactly one BOM, then the header");
+    assert.match(bytes.toString("utf-8"), /\[profile prod-Admin\]/);
+  });
 
   it("writes through a symlinked config and keeps the link", async (t) => {
     const realDir = join(dir, "dot");

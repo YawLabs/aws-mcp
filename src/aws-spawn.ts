@@ -475,13 +475,15 @@ function resolveFromPath(env: NodeJS.ProcessEnv, platform: NodeJS.Platform, prob
 /**
  * True if the CLI would read a `file://` path we mint under this directory as
  * itself. The CLI runs `expandvars(expanduser(path))` on a paramfile path
- * (awscli/paramfile.py), so a `$` or `%` in it becomes a variable lookup and a
- * LEADING `~` becomes the home directory. An 8.3 short name such as `JEFF~1` is
+ * (awscli/paramfile.py), so a `$` in it (or a `%`, on Windows only -- ntpath's
+ * expandvars handles `%NAME%`, posixpath's does not) becomes a variable lookup
+ * and a LEADING `~` becomes the home directory. An 8.3 short name such as `JEFF~1` is
  * fine: only a leading tilde expands.
  *
  * Checked before writing rather than after failing, so the caller gets a message
  * naming TMP/TEMP instead of a CLI error about a path it never wrote.
  */
-export function isCliSafeFilePath(p: string): boolean {
-  return !/[$%]/.test(p) && !p.startsWith("~");
+export function isCliSafeFilePath(p: string, platform: NodeJS.Platform = process.platform): boolean {
+  const vars = platform === "win32" ? /[$%]/ : /\$/;
+  return !vars.test(p) && !p.startsWith("~");
 }

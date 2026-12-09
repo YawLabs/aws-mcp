@@ -36,6 +36,7 @@ export const sessionTools: readonly Tool[] = [
       if (profile === undefined && region === undefined) {
         return {
           ok: false,
+          errorKind: "bad_input",
           error:
             "Nothing to set — pass at least one of 'profile' or 'region'. Use aws_session_get to read current values.",
         };
@@ -49,21 +50,21 @@ export const sessionTools: readonly Tool[] = [
       if (profile !== undefined) {
         const trimmed = profile.trim();
         if (!trimmed) {
-          return { ok: false, error: "Profile name cannot be empty" };
+          return { ok: false, errorKind: "bad_input", error: "Profile name cannot be empty" };
         }
         if (!isValidProfileName(trimmed)) {
           // Same text setProfile would have thrown -- shared so the two can't
           // drift, since this path exists purely to validate ahead of it.
-          return { ok: false, error: invalidProfileMessage(trimmed) };
+          return { ok: false, errorKind: "bad_input", error: invalidProfileMessage(trimmed) };
         }
       }
       if (region !== undefined) {
         const trimmed = region.trim();
         if (!trimmed) {
-          return { ok: false, error: "Region cannot be empty" };
+          return { ok: false, errorKind: "bad_input", error: "Region cannot be empty" };
         }
         if (!isValidRegionName(trimmed)) {
-          return { ok: false, error: invalidRegionMessage(trimmed) };
+          return { ok: false, errorKind: "bad_input", error: invalidRegionMessage(trimmed) };
         }
       }
       // Both inputs valid -- now apply. setProfile/setRegion re-trim, so the

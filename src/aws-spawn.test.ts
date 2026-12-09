@@ -566,8 +566,15 @@ describe("isCliSafeFilePath", () => {
     // awscli/paramfile.py runs expandvars(expanduser(path)) on a paramfile path,
     // so these never reach the file system as themselves.
     assert.equal(isCliSafeFilePath("C:\\Users\\$user\\AppData\\Local\\Temp"), false);
-    assert.equal(isCliSafeFilePath("C:\\Users\\%USERNAME%\\Temp"), false);
+    assert.equal(isCliSafeFilePath("C:\\Users\\%USERNAME%\\Temp", "win32"), false);
     assert.equal(isCliSafeFilePath("~/tmp"), false);
+    assert.equal(isCliSafeFilePath("/tmp/$user/x", "linux"), false);
+  });
+
+  it("accepts a '%' on POSIX, where posixpath.expandvars leaves it alone", () => {
+    assert.equal(isCliSafeFilePath("/tmp/100%/aws-mcp-input-AbC123", "linux"), true);
+    assert.equal(isCliSafeFilePath("/tmp/100%/aws-mcp-input-AbC123", "darwin"), true);
+    assert.equal(isCliSafeFilePath("/tmp/100%/aws-mcp-input-AbC123", "win32"), false);
   });
 
   it("accepts an ordinary temp directory, 8.3 short names included", () => {

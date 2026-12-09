@@ -2,7 +2,7 @@ import { z } from "zod";
 import { type AwsCallFailure, runAwsCall } from "../aws-cli.js";
 import { CLI_PARSE_EXIT_CODE, cliParseFailureHint } from "./call.js";
 import { validateCursorToken } from "./resource.js";
-import { failureToolResult, type Tool, type ToolResult } from "./tool.js";
+import { failureToolResult, type Tool, type ToolContext, type ToolResult } from "./tool.js";
 
 /**
  * When --max-items is passed and the underlying API truncates, the AWS CLI
@@ -43,6 +43,13 @@ export function extractNextToken(data: unknown): string | null {
 export function wrapQueryForPagination(userQuery: string): string {
   return `{NextToken: NextToken, items: ${userQuery}}`;
 }
+
+// runAwsCall's --query cap (aws-cli.ts), which measures the WRAPPED query.
+const MAX_QUERY_LENGTH = 2048;
+/** Characters wrapQueryForPagination adds around the caller's query. */
+export const PAGINATION_QUERY_OVERHEAD = wrapQueryForPagination("").length;
+/** The longest `query` aws_paginate accepts: the cap less the wrapper. */
+export const MAX_PAGINATE_QUERY_LENGTH = MAX_QUERY_LENGTH - PAGINATION_QUERY_OVERHEAD;
 
 const DEFAULT_MAX_ITEMS = 100;
 const MAX_MAX_ITEMS = 10_000;
@@ -93,7 +100,9 @@ export const paginateTools: readonly Tool[] = [
       params: z
         .record(z.string(), z.unknown())
         .optional()
-        .describe("Operation parameters (PascalCase keys) passed via --cli-input-json."),
+        .describe(
+          "Operation parameters keyed by API member names (PascalCase for most services, camelCase for some, e.g. bedrock-runtime), passed via --cli-input-json.",
+        ),
       query: z
         .string()
         .optional()
@@ -115,7 +124,7 @@ export const paginateTools: readonly Tool[] = [
       region: z.string().optional().describe("Override session region for this call."),
       timeoutMs: z.number().int().positive().optional().describe("Timeout in milliseconds. Default 60000."),
     }),
-    handler: async (input: unknown): Promise<ToolResult> => {
+    handler: async (input: unknown, ctx?: ToolContext): Promise<ToolResult> => {
       const i = input as {
         service: string;
         operation: string;
@@ -128,7 +137,7 @@ export const paginateTools: readonly Tool[] = [
         timeoutMs?: number;
       };
       // startingToken lands in extraFlags as a bare --starting-token arg, so
-      // argv-safety it the same way resource.ts guards its cursors: a
+      // check it for argv safety the same way resource.ts guards its cursors: a
       // leading-hyphen or absurdly long token would otherwise leak as a flag,
       // and a `file://` / `fileb://` one would make the CLI send the contents of
       // a local file as the cursor.
@@ -154,6 +163,16 @@ export const paginateTools: readonly Tool[] = [
       }
 
       const userQuery = i.query?.trim();
+      // Checked here, before wrapping: runAwsCall's own check would report the
+      // wrapped length, a number the caller never wrote. errorKind matches the
+      // bad_input that check returned before this one existed.
+      if (userQuery && userQuery.length > MAX_PAGINATE_QUERY_LENGTH) {
+        return {
+          ok: false,
+          errorKind: "bad_input",
+          error: `query expression too long (${userQuery.length} chars; max ${MAX_PAGINATE_QUERY_LENGTH} for aws_paginate, which wraps it as {NextToken: NextToken, items: <query>} within the ${MAX_QUERY_LENGTH}-char --query limit). Simplify the JMESPath expression.`,
+        };
+      }
       const queryWrapped = userQuery ? wrapQueryForPagination(userQuery) : undefined;
 
       const result = await runAwsCall({
@@ -166,6 +185,7 @@ export const paginateTools: readonly Tool[] = [
         outputFormat: "json",
         timeoutMs: i.timeoutMs,
         extraFlags,
+        signal: ctx?.signal,
       });
 
       if (!result.ok) {

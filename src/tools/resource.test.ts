@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { AwsCallResult } from "../aws-cli.js";
 import { _resetSession } from "../session.js";
 import {
+  applyJsonPatch,
   CURSOR_MAX_LEN,
   extractProgressFields,
   isTransientPollFailure,
@@ -16,6 +17,8 @@ import {
   parseResourceProperties,
   pollUntilTerminal,
   resourceTools,
+  retryAfterTargetMs,
+  summarizePatch,
   TERMINAL_STATUSES,
   TYPE_NAME_RE,
   validateCursorToken,
@@ -1638,5 +1641,263 @@ describe("aws_resource_update schema -- RFC 6902 required members", () => {
     assert.equal(parse({ op: "move", path: "/B", from: "/A" }), true);
     assert.equal(parse({ op: "copy", path: "/B", from: "/A" }), true);
     assert.equal(parse({ op: "remove", path: "/A" }), true);
+  });
+});
+
+describe("full-pass fixes", () => {
+  const argvOf = (r: { ok: boolean; data?: unknown; error?: string }): string[] => {
+    assert.equal(r.ok, true, `handler failed: ${r.error}`);
+    const argv = (r.data as { commandArgv?: string[] }).commandArgv;
+    assert.ok(Array.isArray(argv));
+    return argv;
+  };
+  const valueAfter = (argv: string[], flag: string): string | undefined => {
+    const i = argv.indexOf(flag);
+    return i < 0 ? undefined : argv[i + 1];
+  };
+
+  it("create accepts an EMPTY clientToken as 'none' instead of rejecting it", async () => {
+    const r = await withFakeAws("call_echo_args", () =>
+      createResource.handler({
+        typeName: "AWS::SSM::Parameter",
+        desiredState: { Name: "/my/p", Type: "String", Value: "v" },
+        clientToken: "",
+      }),
+    );
+    const argv = argvOf(r);
+    assert.ok(argv.includes("create-resource"));
+    assert.equal(argv.includes("--client-token"), false);
+  });
+
+  it("every handler forwards ctx.signal to the CLI call (an aborted request spawns nothing)", async () => {
+    const ctx: ToolContext = { reportProgress: () => {}, signal: AbortSignal.abort() };
+    const calls: Array<[string, () => Promise<{ ok: boolean; errorKind?: string }>]> = [
+      ["get", () => getResource.handler({ typeName: "AWS::Lambda::Function", identifier: "f" }, ctx)],
+      ["list", () => listResource.handler({ typeName: "AWS::Lambda::Function" }, ctx)],
+      ["create", () => createResource.handler({ typeName: "AWS::SSM::Parameter", desiredState: { Name: "/p" } }, ctx)],
+      [
+        "update",
+        () =>
+          updateResource.handler(
+            {
+              typeName: "AWS::Lambda::Function",
+              identifier: "f",
+              patchDocument: [{ op: "replace", path: "/MemorySize", value: 512 }],
+            },
+            ctx,
+          ),
+      ],
+      ["delete", () => deleteResource.handler({ typeName: "AWS::S3::Bucket", identifier: "b" }, ctx)],
+      ["status", () => statusResource.handler({ requestToken: "req-tok-1" }, ctx)],
+      [
+        "diff",
+        () =>
+          diffResource.handler(
+            {
+              typeName: "AWS::Lambda::Function",
+              identifier: "f",
+              patchDocument: [{ op: "replace", path: "/MemorySize", value: 512 }],
+            },
+            ctx,
+          ),
+      ],
+    ];
+    for (const [name, call] of calls) {
+      const r = await withFakeAws("call_echo_args", call);
+      assert.equal(r.ok, false, name);
+      assert.equal(r.errorKind, "cancelled", name);
+    }
+  });
+
+  it("pollUntilTerminal hands ctx.signal to each poll call", async () => {
+    const controller = new AbortController();
+    const seen: Array<AbortSignal | undefined> = [];
+    const awsCall = async (opts: { signal?: AbortSignal }): Promise<AwsCallResult> => {
+      seen.push(opts.signal);
+      return progressResponse({ OperationStatus: "SUCCESS", RequestToken: "tok-1" });
+    };
+    const r = await pollUntilTerminal(
+      {
+        requestToken: "tok-1",
+        pollIntervalMs: 10,
+        maxWaitMs: 1_000,
+        ctx: { reportProgress: () => {}, signal: controller.signal },
+      },
+      awsCall,
+      async () => {},
+    );
+    assert.equal(r.ok, true);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0], controller.signal);
+  });
+
+  it("aws_resource_list clamps maxResults to 1..100 for a direct handler caller", async () => {
+    for (const [given, expected] of [
+      [500, "100"],
+      [0, "1"],
+      [-3, "1"],
+      [7.9, "7"],
+    ] as const) {
+      const argv = argvOf(
+        await withFakeAws("call_echo_args", () =>
+          listResource.handler({ typeName: "AWS::SSM::Parameter", maxResults: given }),
+        ),
+      );
+      assert.equal(valueAfter(argv, "--max-results"), expected, `maxResults ${given}`);
+    }
+  });
+
+  it("aws_resource_list treats a whitespace-only nextToken as the first page", async () => {
+    const argv = argvOf(
+      await withFakeAws("call_echo_args", () =>
+        listResource.handler({ typeName: "AWS::SSM::Parameter", nextToken: "   " }),
+      ),
+    );
+    assert.equal(argv.includes("--next-token"), false);
+  });
+
+  it("aws_resource_get falls back to the requested identifier when the response carries none", async () => {
+    const r = await withFakeAws("call_echo_args", () =>
+      getResource.handler({ typeName: "AWS::Lambda::Function", identifier: "my-fn" }),
+    );
+    assert.equal(r.ok, true, r.error ?? "");
+    assert.equal((r.data as { identifier?: string }).identifier, "my-fn");
+  });
+
+  it("awaited mutation keeps the last poll as command AND adds the mutation's own invocation", async () => {
+    const r = await withFakeAws("resource_create_then_status_success", () =>
+      createResource.handler({
+        typeName: "AWS::SSM::Parameter",
+        desiredState: { Name: "/my/p", Type: "String", Value: "v" },
+        awaitCompletion: true,
+        pollIntervalMs: 20,
+        maxWaitMs: 60_000,
+      }),
+    );
+    assert.equal(r.ok, true, r.error ?? "");
+    const d = r.data as {
+      command: string;
+      commandArgv: string[];
+      mutationCommand?: string;
+      mutationCommandArgv?: string[];
+    };
+    assert.match(d.command, /get-resource-request-status/);
+    assert.ok(d.commandArgv.includes("get-resource-request-status"));
+    assert.match(d.mutationCommand ?? "", /create-resource/);
+    assert.ok(d.mutationCommandArgv?.includes("create-resource"));
+  });
+
+  it("not-awaited mutation does not add mutationCommand (command already is the mutation)", async () => {
+    const r = await withFakeAws("resource_create_then_status_success", () =>
+      createResource.handler({
+        typeName: "AWS::SSM::Parameter",
+        desiredState: { Name: "/my/p", Type: "String", Value: "v" },
+      }),
+    );
+    assert.equal(r.ok, true, r.error ?? "");
+    assert.equal((r.data as { mutationCommand?: string }).mutationCommand, undefined);
+  });
+});
+
+describe("RetryAfter as a number (cli_timestamp_format = wire)", () => {
+  it("retryAfterTargetMs reads epoch seconds, ISO strings, and rejects junk", () => {
+    assert.equal(retryAfterTargetMs(1_700_000_000), 1_700_000_000_000);
+    assert.equal(retryAfterTargetMs("2023-11-14T22:13:20.000Z"), 1_700_000_000_000);
+    assert.equal(retryAfterTargetMs("not a date"), null);
+    assert.equal(retryAfterTargetMs(""), null);
+    assert.equal(retryAfterTargetMs(Number.NaN), null);
+    assert.equal(retryAfterTargetMs(undefined), null);
+  });
+
+  it("extractProgressFields normalizes a numeric RetryAfter to ISO 8601", () => {
+    assert.equal(extractProgressFields({ RetryAfter: 1_700_000_000 }).retryAfter, "2023-11-14T22:13:20.000Z");
+    assert.equal(extractProgressFields({ RetryAfter: 1_700_000_000.5 }).retryAfter, "2023-11-14T22:13:20.500Z");
+  });
+
+  it("pollUntilTerminal honors a numeric RetryAfter over pollIntervalMs", async () => {
+    const inOneSecond = (Date.now() + 1_000) / 1000;
+    const responses: Record<string, unknown>[] = [
+      { OperationStatus: "IN_PROGRESS", RequestToken: "tok-1", RetryAfter: inOneSecond },
+      { OperationStatus: "SUCCESS", RequestToken: "tok-1" },
+    ];
+    let i = 0;
+    const awsCall = async (): Promise<AwsCallResult> => progressResponse(responses[i++]);
+    const sleeps: number[] = [];
+    const r = await pollUntilTerminal(
+      { requestToken: "tok-1", pollIntervalMs: 100, maxWaitMs: 60_000 },
+      awsCall,
+      async (ms) => {
+        sleeps.push(ms);
+      },
+    );
+    assert.equal(r.ok, true);
+    assert.equal(sleeps.length, 1);
+    assert.ok(sleeps[0] > 200, `expected the numeric RetryAfter to win, got ${sleeps[0]}`);
+  });
+});
+
+describe("summarizePatch reads `before` from the working copy (index shifts)", () => {
+  const run = (ops: Parameters<typeof summarizePatch>[0]) => {
+    const before = { Tags: ["a", "b", "c"] };
+    return summarizePatch(ops, before, applyJsonPatch(before, ops));
+  };
+
+  it("two `remove /Tags/0` report a then b, not a twice", () => {
+    assert.deepEqual(
+      run([
+        { op: "remove", path: "/Tags/0" },
+        { op: "remove", path: "/Tags/0" },
+      ]),
+      [
+        { op: "remove", path: "/Tags/0", before: "a", after: undefined },
+        { op: "remove", path: "/Tags/0", before: "b", after: undefined },
+      ],
+    );
+  });
+
+  it("`add /Tags/0` then `replace /Tags/1` reports the replace's before as a (the shifted element)", () => {
+    assert.deepEqual(
+      run([
+        { op: "add", path: "/Tags/0", value: "z" },
+        { op: "replace", path: "/Tags/1", value: "q" },
+      ]),
+      [
+        { op: "add", path: "/Tags/0", before: undefined, after: "z" },
+        { op: "replace", path: "/Tags/1", before: "a", after: "q" },
+      ],
+    );
+  });
+});
+
+describe("preview `add` refuses an array element under a missing parent", () => {
+  it("rejects `add /Tags/-` and `add /Tags/0` when Tags does not exist", () => {
+    assert.throws(
+      () => applyJsonPatch({}, [{ op: "add", path: "/Tags/-", value: { Key: "k", Value: "v" } }]),
+      /addresses an array element \('-'\) under '\/Tags', which does not exist/,
+    );
+    assert.throws(() => applyJsonPatch({}, [{ op: "add", path: "/Tags/0", value: "x" }]), /does not exist/);
+    assert.throws(() => applyJsonPatch({}, [{ op: "add", path: "/A/B/-", value: "x" }]), /under '\/A\/B'/);
+  });
+
+  it("still materializes missing OBJECT parents for a key, and still appends to an existing array", () => {
+    assert.deepEqual(applyJsonPatch({}, [{ op: "add", path: "/Environment/Variables/K", value: "v" }]), {
+      Environment: { Variables: { K: "v" } },
+    });
+    assert.deepEqual(applyJsonPatch({ Tags: [] }, [{ op: "add", path: "/Tags/-", value: "x" }]), { Tags: ["x"] });
+    // A numeric KEY on an existing object is an ordinary key, not refused.
+    assert.deepEqual(applyJsonPatch({ M: {} }, [{ op: "add", path: "/M/0", value: "x" }]), { M: { 0: "x" } });
+  });
+
+  it("aws_resource_diff fails the preview with the message", async () => {
+    // resource_diff_get_ok's document has no `Layers` key.
+    const r = await withFakeAws("resource_diff_get_ok", () =>
+      diffResource.handler({
+        typeName: "AWS::Lambda::Function",
+        identifier: "my-fn",
+        patchDocument: [{ op: "add", path: "/Layers/-", value: "arn:aws:lambda:us-east-1:123456789012:layer:l:1" }],
+      }),
+    );
+    assert.equal(r.ok, false);
+    assert.match(r.error ?? "", /Patch application failed: .*under '\/Layers', which does not exist/);
   });
 });

@@ -44,7 +44,7 @@ const MAX_MAX_LENGTH = 1_000_000;
 const DEFAULT_SEARCH_LIMIT = 10;
 const MAX_SEARCH_LIMIT = 50;
 // One budget for the WHOLE exchange: connect, response headers, and the body
-// read after them (readBodyWithCap, the search handler's JSON parse). Exported
+// read after them (readBodyWithCap, for page HTML and search JSON alike). Exported
 // so the timeout tests tick the real value instead of mirroring it.
 export const FETCH_TIMEOUT_MS = 30_000;
 
@@ -57,6 +57,9 @@ const SEARCH_HOSTNAME = new URL(SEARCH_API_URL).hostname;
 // 5 MB mirrors aws-cli.ts's per-stream stdout cap so both ingress paths into
 // this process carry the same ceiling; real AWS doc pages are 10-800 KB.
 const MAX_DOC_HTML_BYTES = 5 * 1024 * 1024;
+// The same ceiling for aws_docs_search's JSON body. A full MAX_SEARCH_LIMIT
+// page of results is tens of KB, so this only ever stops a misbehaving backend.
+const MAX_SEARCH_BODY_BYTES = MAX_DOC_HTML_BYTES;
 
 // Gates the unrenderable-page check in detectUnrenderablePage and nothing else.
 // It is not a floor on what a read may return: a genuinely short page is served
@@ -801,11 +804,27 @@ interface PaginatedContent {
  * then calls again with `nextStartIndex` if `hasMore`. Out-of-range
  * startIndex clamps to the end and returns an empty window rather than
  * throwing -- the agent gets `hasMore: false` and stops.
+ *
+ * Indexes are UTF-16 code units (String#length), so a window end can fall
+ * between the two halves of a surrogate pair (an emoji, a CJK extension
+ * character). Cutting there would end one window and start the next with a
+ * lone surrogate, which JSON serializes as an unpaired `\uD83D` escape. The end
+ * moves back one unit to keep the pair whole -- or forward one when that would
+ * leave the window empty (maxLength 1 starting on a pair), so a window always
+ * advances.
  */
 export function paginateContent(markdown: string, startIndex: number, maxLength: number): PaginatedContent {
   const total = markdown.length;
   const start = Math.max(0, Math.min(startIndex, total));
-  const end = Math.min(start + maxLength, total);
+  let end = Math.min(start + maxLength, total);
+  if (
+    end > start &&
+    end < total &&
+    isHighSurrogate(markdown.charCodeAt(end - 1)) &&
+    isLowSurrogate(markdown.charCodeAt(end))
+  ) {
+    end = end - 1 > start ? end - 1 : end + 1;
+  }
   const hasMore = end < total;
   return {
     content: markdown.slice(start, end),
@@ -815,6 +834,14 @@ export function paginateContent(markdown: string, startIndex: number, maxLength:
     hasMore,
     nextStartIndex: hasMore ? end : null,
   };
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
 }
 
 /** Fetch with an AbortController-backed timeout. Injectable for tests. */
@@ -1406,15 +1433,25 @@ export function buildDocsTools(fetchImpl: FetchImpl = fetch, envFacts?: FetchEnv
               error: `AWS docs search returned HTTP ${response.status} ${response.statusText}.`,
             };
           }
+          // Read through the same byte cap and still-armed timeout as a page
+          // read: headers arriving says nothing about whether the JSON body
+          // ever will, or how big it is. response.json() would buffer a body
+          // of any size before parsing it.
+          const body = await readBodyWithCap(response, MAX_SEARCH_BODY_BYTES, timed.signal);
+          if (body.kind === "timeout") return timedOut(abortError());
+          if (body.kind === "error") {
+            return { ok: false, error: `Failed to read the AWS docs search response body: ${body.message}.` };
+          }
+          if (body.kind === "too_large") {
+            const observed = body.bytes !== null ? ` (content-length ${body.bytes} bytes)` : "";
+            return {
+              ok: false,
+              error: `AWS docs search returned more than ${MAX_SEARCH_BODY_BYTES / 1024 / 1024} MB${observed}. A real result page is tens of KB at most, so the search backend (${SEARCH_HOSTNAME}) is answering with something other than search results.`,
+            };
+          }
           try {
-            // Raced against the same timeout as the request: headers arriving
-            // says nothing about whether the JSON body ever will.
-            json = await raceAbort(response.json(), timed.signal);
+            json = JSON.parse(body.html);
           } catch (err) {
-            if (isAbortError(err)) {
-              discardBody(response);
-              return timedOut(err);
-            }
             const msg = err instanceof Error ? err.message : String(err);
             return { ok: false, error: `AWS docs search returned a non-JSON body: ${msg}.` };
           }

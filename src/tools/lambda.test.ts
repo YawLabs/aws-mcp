@@ -738,8 +738,31 @@ describe("aws_lambda_invoke — temp files are cleaned up on every path", () => 
       assert.equal(r.errorKind, "bad_input");
       assert.equal(r.data, undefined);
       assert.match(r.error ?? "", pattern);
+      // No suggestion for this kind: the key is ABSENT, not present-and-undefined.
+      assert.equal("suggestion" in r, false);
       assert.deepEqual(lambdaTmpDirs(), before);
     }
+  });
+
+  it("forwards client cancellation: a hung invoke is killed and cleaned up", async () => {
+    // Forwarding is deliberate (see the comment at the runAwsCall site): a kill
+    // cannot re-run or undo an at-most-once invoke, it only drops a response
+    // the cancelling client no longer wants. Without forwarding this would wait
+    // out the 15-minute-plus spawn backstop.
+    process.env.AWS_MCP_FAKE_SCENARIO = "lambda_invoke_hang";
+    const before = lambdaTmpDirs();
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 200);
+    const started = Date.now();
+    const r = (await tool.handler(
+      { functionName: "my-fn", payload: { k: 1 } },
+      { reportProgress: () => {}, signal: controller.signal },
+    )) as InvokeResult;
+    assert.ok(Date.now() - started < 10_000, "must stop on abort, not wait out the spawn timeout");
+    assert.equal(r.ok, false);
+    assert.equal(r.errorKind, "cancelled");
+    assert.match(r.error ?? "", /reached AWS/);
+    assert.deepEqual(lambdaTmpDirs(), before);
   });
 });
 

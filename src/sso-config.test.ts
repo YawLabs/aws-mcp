@@ -97,7 +97,9 @@ describe("deriveProfileNames", () => {
   const e = (accountId: string, accountName: string, roleName: string) => ({ accountId, accountName, roleName });
 
   it("sanitizes the account name", () => {
-    assert.equal(sanitizeAccountName("My Prod (EU)!"), "My-Prod-EU-");
+    assert.equal(sanitizeAccountName("My Prod (EU)!"), "My-Prod-EU");
+    assert.equal(sanitizeAccountName("Prod (EU)"), "Prod-EU", "no trailing dash");
+    assert.equal(sanitizeAccountName(`${"a".repeat(127)} b`), "a".repeat(127), "no trailing dash after the cap");
     assert.equal(sanitizeAccountName("--=x"), "x");
     assert.equal(sanitizeAccountName("日本"), "");
     assert.deepEqual(deriveProfileNames([e("111111111111", "My Prod", "Admin")], DEFAULT_NAME_TEMPLATE, "acme"), [
@@ -128,6 +130,26 @@ describe("deriveProfileNames", () => {
     assert.deepEqual(deriveProfileNames([e("111111111111", "日本", "Admin")], "{accountName}", "acme"), [
       "111111111111-Admin",
     ]);
+  });
+
+  it("does not double the dash between a sanitized name and the role", () => {
+    assert.deepEqual(deriveProfileNames([e("111111111111", "Prod (EU)", "Admin")], DEFAULT_NAME_TEMPLATE, "acme"), [
+      "Prod-EU-Admin",
+    ]);
+  });
+
+  it("shortens the account NAME, not the clash account-ID suffix, when the result is over 128 chars", () => {
+    const long = "x".repeat(140);
+    const names = deriveProfileNames(
+      [e("111111111111", long, "Admin"), e("222222222222", long, "Admin")],
+      DEFAULT_NAME_TEMPLATE,
+      "acme",
+    );
+    assert.equal(names.length, 2);
+    assert.notEqual(names[0], names[1], "the clash group must keep distinct names");
+    assert.ok(names[0].endsWith("-111111111111-Admin"), names[0]);
+    assert.ok(names[1].endsWith("-222222222222-Admin"), names[1]);
+    for (const n of names) assert.ok(n.length <= 128, `${n.length} chars`);
   });
 
   it("expands every placeholder", () => {

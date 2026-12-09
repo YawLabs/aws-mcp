@@ -23,12 +23,13 @@
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
-import { closeSync, fchmodSync, mkdtempSync, openSync, rmSync, writeSync } from "node:fs";
+import { closeSync, fchmodSync, mkdtempSync, openSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { awsChildEnv, isCliSafeFilePath, resolveAwsCommand } from "./aws-spawn.js";
 import { type AuthErrorKind, classifyAuthError, parseAwsError } from "./errors.js";
+import { writeAllSync } from "./ini-file.js";
 import { KILL_ESCALATION_MS, killProc, procHasExited } from "./kill-proc.js";
 import { assertPrivateMode } from "./private-file.js";
 import {
@@ -174,9 +175,16 @@ const REDACTED_VALUE_FLAGS: ReadonlySet<string> = new Set([
  */
 export function redactDisplayArgs(args: readonly string[]): string[] {
   const out = [...args];
-  for (let i = 0; i < out.length - 1; i++) {
+  for (let i = 0; i < out.length; i++) {
     if (REDACTED_VALUE_FLAGS.has(out[i])) {
-      out[i + 1] = `<redacted len=${out[i + 1].length}>`;
+      if (i + 1 < out.length) out[i + 1] = `<redacted len=${out[i + 1].length}>`;
+      continue;
+    }
+    // The CLI also accepts the joined `--flag=value` form; keep the flag and
+    // redact only what follows the first `=`.
+    const eq = out[i].indexOf("=");
+    if (eq > 0 && REDACTED_VALUE_FLAGS.has(out[i].slice(0, eq))) {
+      out[i] = `${out[i].slice(0, eq + 1)}<redacted len=${out[i].length - eq - 1}>`;
     }
   }
   return out;
@@ -299,8 +307,8 @@ export function truncateForErrorMsg(text: string): string {
 }
 
 // Not exported: runAwsCall is the only consumer, and no .d.ts ships (the
-// published `files` list is dist/index.js alone), so there is no external
-// caller to name this type.
+// published `files` list is bin/aws-mcp.mjs, dist/index.js and its source map,
+// plus LICENSE and README.md), so there is no external caller to name this type.
 interface AwsCallOptions {
   service: string;
   operation: string;
@@ -539,7 +547,7 @@ const LOCAL_DISCLOSURE_COMMANDS = new Map<string, string>([
   ["history list", "lists the AWS CLI commands recorded locally, with their arguments"],
 ]);
 
-function validateNames(service: string, operationTokens: string[]): string | null {
+export function validateNames(service: string, operationTokens: string[]): string | null {
   if (!SAFE_NAME_RE.test(service)) {
     return `Invalid service '${service}'. Must be kebab-case alphanumeric (e.g. 's3api', 'ec2', 'lambda').`;
   }
@@ -824,11 +832,12 @@ export function runAwsCall(opts: AwsCallOptions): Promise<AwsCallResult> {
         // fstat below need. bin/aws-mcp.mjs defaults AWS_MCP_RUNTIME=auto, so
         // oam is the runtime whenever one is found.
         //
-        // The creation mode is dropped on oam too -- a file opened 0o400 comes
-        // back writable there, where node marks it read-only, and writeFileSync's
-        // `mode` goes the same way -- so the 0600 this file's privacy is
-        // documented on is only real if chmod sets it, which oam does honour
-        // (fchmodSync included).
+        // Before oam 0.19.1 the creation mode was dropped too -- a file opened
+        // 0o400 came back writable there, where node marks it read-only, and
+        // writeFileSync's `mode` went the same way. oam 0.19.1+ (the launcher's
+        // floor) honours it, but a client running `oam run` directly bypasses the
+        // floor, so the 0600 this file's privacy is documented on is made real by
+        // chmod, which every oam honours (fchmodSync included).
         // That makes the mode on the FILE the part this code can guarantee on both
         // runtimes; the containing directory is the other half, and there the
         // split is by platform, as lambda.ts documents for its own temp files:
@@ -862,7 +871,9 @@ export function runAwsCall(opts: AwsCallOptions): Promise<AwsCallResult> {
           // the mode reads back 0666 whatever we ask for (measured, win32/arm64) --
           // privacy there rests on the per-user %TEMP% ACL, as above.
           assertPrivateMode(fd, paramsFile, "Point TMPDIR, TMP or TEMP at a native filesystem such as /tmp.");
-          writeSync(fd, toAsciiJson(json));
+          // Loops on the byte count: a short write must not hand the CLI a
+          // truncated payload. See writeAllSync.
+          writeAllSync(fd, toAsciiJson(json));
         } finally {
           closeSync(fd);
         }

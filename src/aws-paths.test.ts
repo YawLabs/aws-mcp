@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { expandVars, resolveAwsConfigPath, resolveAwsCredentialsPath } from "./aws-paths.js";
+import { expandUser, expandVars, resolveAwsConfigPath, resolveAwsCredentialsPath } from "./aws-paths.js";
 
 // A literal "${NAME}" is what these tests feed in; building it from `$` keeps
 // the lint rule against accidental template placeholders meaningful elsewhere.
@@ -33,6 +33,19 @@ describe("expandVars (Python os.path.expandvars)", () => {
     const tricky = { A: "%B%", B: "boom", C: "$B" };
     assert.equal(expandVars("$A", tricky, true), "%B%");
     assert.equal(expandVars("%C%", tricky, true), "$B");
+  });
+});
+
+describe("expandUser (Python os.path.expanduser)", () => {
+  it("expands ~ and ~/x on every platform", () => {
+    assert.equal(expandUser("~", false), homedir());
+    assert.equal(expandUser("~/.aws/cfg", false), join(homedir(), ".aws/cfg"));
+    assert.equal(expandUser("~/.aws/cfg", true), join(homedir(), ".aws/cfg"));
+  });
+
+  it("expands ~\\x only on Windows; posixpath leaves it literal", () => {
+    assert.equal(expandUser("~\\.aws\\cfg", true), join(homedir(), ".aws\\cfg"));
+    assert.equal(expandUser("~\\.aws\\cfg", false), "~\\.aws\\cfg");
   });
 });
 

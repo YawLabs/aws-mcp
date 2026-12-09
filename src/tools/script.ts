@@ -46,7 +46,7 @@ import type { Tool, ToolResult } from "./tool.js";
  *
  * RUNTIME CAVEAT (oam.js): `codeGeneration: { strings: false }` is honored by
  * Node but NOT by oam -- under oam, `eval` and `Function` still work inside the
- * context. Measured, not assumed, and re-measured against oam 0.22.0: still
+ * context. Measured, not assumed, and re-measured against oam 0.23.1: still
  * divergent, so this is a standing difference rather than a bug awaiting a fix.
  * Given the bridge-constructor path above, that divergence changes how
  * convenient an escape is, not whether one exists. Do not treat the
@@ -215,8 +215,7 @@ async function unwrap(tool: Tool, input: unknown): Promise<unknown> {
 }
 
 /**
- * Mirror of aws_paginate's input schema, minus fields the auto-loop manages
- * itself (`startingToken`) and minus fields aws_paginate doesn't expose
+ * Mirror of aws_paginate's input schema, minus fields aws_paginate doesn't expose
  * today (`outputFormat` -- aws_paginate hard-codes JSON because the wrapper
  * needs to parse the response shape for next-token extraction). If
  * aws_paginate ever surfaces outputFormat, add it here too -- this interface
@@ -232,6 +231,8 @@ interface PaginateAllInput {
   profile?: string;
   region?: string;
   timeoutMs?: number;
+  /** Where the FIRST page starts (resuming a prior partial run); later pages use the token each page returns. */
+  startingToken?: string;
   maxPages?: number;
 }
 
@@ -267,7 +268,12 @@ export function buildPaginateAll(paginateTool: Tool) {
         ? Math.floor(base.maxPages)
         : DEFAULT_MAX_PAGES;
     const maxPages = Math.max(1, Math.min(requested, MAX_PAGES_HARD_CAP));
-    let token: string | undefined;
+    // Seed from the caller's startingToken so a resume (`paginateAll({...,
+    // startingToken: prev.nextToken})`) really resumes. Spreading `base` and
+    // then writing `startingToken: token` used to overwrite it with undefined
+    // on page 1, silently restarting the listing from the top.
+    let token: string | undefined =
+      typeof base.startingToken === "string" && base.startingToken.length > 0 ? base.startingToken : undefined;
     const items: unknown[] = [];
     let pages = 0;
     let hasMore = false;
@@ -436,6 +442,63 @@ function isErrorLike(v: unknown): v is ScriptFailure {
   return typeof v === "object" && v !== null && typeof (v as { message?: unknown }).message === "string";
 }
 
+/** Slack past the remaining budget, so every cut lands strictly beyond the cap and the caller's `> cap` check still fires. */
+const LOG_CUT_SLACK = 16;
+
+/**
+ * JSON.stringify that stops descending once roughly `budget` chars have been
+ * emitted. `used` is a LOWER bound on the output so far (keys, scalars, one
+ * char per container; commas, colons and escapes ignored), so nothing is
+ * dropped or shortened until the real output is already past the budget --
+ * the prefix up to the budget is byte-identical to an unbounded stringify.
+ * Past it, values are omitted (undefined) and long strings sliced, which keeps
+ * the work proportional to the budget instead of to the argument.
+ */
+function boundedStringify(a: unknown, budget: number): string | undefined {
+  const limit = budget + LOG_CUT_SLACK;
+  let used = 0;
+  return JSON.stringify(a, function (this: unknown, key: string, value: unknown) {
+    if (used > limit) return undefined;
+    if (!Array.isArray(this)) used += key.length;
+    if (typeof value === "string") {
+      const room = limit - used + 1;
+      const v = value.length > room ? value.slice(0, Math.max(0, room)) : value;
+      used += v.length + 2;
+      return v;
+    }
+    if (typeof value === "number" || typeof value === "boolean") used += String(value).length;
+    else if (value === null) used += 4;
+    else if (typeof value === "object") used += 1;
+    return value;
+  });
+}
+
+/** One console argument rendered for the log line, doing at most ~`budget` chars of work. */
+function renderLogArg(a: unknown, budget: number): string {
+  const max = Math.max(0, budget) + LOG_CUT_SLACK;
+  const cut = (s: string) => (s.length > max ? s.slice(0, max) : s);
+  if (typeof a === "string") return cut(a);
+  try {
+    // JSON.stringify RETURNS undefined (no throw) for undefined, a function
+    // and a symbol, which a join would render as an empty slot --
+    // `console.log("v:", undefined)` read as "v: ". Fall through to String()
+    // for those, inside the same try so a throwing toString still lands on
+    // the sentinel below.
+    const s = boundedStringify(a, Math.max(0, budget));
+    return cut(s === undefined ? String(a) : s);
+  } catch {
+    // Second fallback can also throw -- e.g. an object whose `toString` /
+    // `@@toPrimitive` throws will make `String(a)` throw. Swallow that and
+    // emit a sentinel rather than crashing the log capture (which would crash
+    // the whole script).
+    try {
+      return cut(String(a));
+    } catch {
+      return "[unrepresentable]";
+    }
+  }
+}
+
 export async function runScript(
   opts: RunScriptOptions,
   handlers: ScriptHandlers = defaultScriptHandlers(),
@@ -449,30 +512,18 @@ export async function runScript(
         truncatedLogs = true;
         return;
       }
-      const text = args
-        .map((a) => {
-          if (typeof a === "string") return a;
-          try {
-            // JSON.stringify RETURNS undefined (no throw) for undefined, a
-            // function and a symbol, which join() then renders as an empty
-            // slot -- `console.log("v:", undefined)` read as "v: ". Fall
-            // through to String() for those, inside the same try so a
-            // throwing toString still lands on the sentinel below.
-            const s = JSON.stringify(a);
-            return s === undefined ? String(a) : s;
-          } catch {
-            // Second fallback can also throw -- e.g. an object whose
-            // `toString` / `@@toPrimitive` throws will make `String(a)` throw.
-            // Swallow that and emit a sentinel rather than crashing the log
-            // capture (which would crash the whole script).
-            try {
-              return String(a);
-            } catch {
-              return "[unrepresentable]";
-            }
-          }
-        })
-        .join(" ");
+      // Bounded: the line is cut at MAX_LOG_LINE_CHARS anyway, so stop
+      // rendering once the joined text is past the cap (remaining args are
+      // skipped) and hand each arg only the budget that is left. Every cut
+      // happens strictly past the cap, so the visible line -- the first
+      // MAX_LOG_LINE_CHARS chars plus the truncation suffix -- is unchanged.
+      // `console.log(hugeListing)` used to stringify the whole thing first.
+      let text = "";
+      for (let n = 0; n < args.length; n++) {
+        if (text.length > MAX_LOG_LINE_CHARS) break;
+        const part = renderLogArg(args[n], MAX_LOG_LINE_CHARS - text.length);
+        text = n === 0 ? part : `${text} ${part}`;
+      }
       const capped =
         text.length > MAX_LOG_LINE_CHARS ? `${text.slice(0, MAX_LOG_LINE_CHARS)}... [line truncated]` : text;
       logs.push(`[${level}] ${capped}`);
@@ -500,7 +551,41 @@ export async function runScript(
   // sandbox's own Error constructor so a bridge failure arrives as something
   // a script-side `e instanceof Error` recognizes. `runInContext` evaluates
   // inside ctx, so this is the realm's constructor, not the host's.
-  const fresh = runInContext("({ Error })", ctx) as { Error: typeof Error };
+  // JSON too: `toRealm` below uses the sandbox's own JSON.parse to rebuild
+  // bridge results inside the realm. Captured here, before any script code
+  // runs, so a script reassigning its `JSON.parse` cannot redirect it.
+  const fresh = runInContext("({ Error, JSON })", ctx) as { Error: typeof Error; JSON: typeof JSON };
+  const freshParse = fresh.JSON.parse;
+
+  // Bridge handlers return HOST-realm data, so a script-side `x instanceof
+  // Array` (or `instanceof Object`) said false for a perfectly ordinary list,
+  // and its prototype methods were the host's. Rebuild the value in the
+  // sandbox realm with the sandbox's own JSON.parse. Bridge data is already
+  // JSON-shaped -- it is what the same tool would return over MCP, which
+  // index.ts serializes -- so the round-trip loses nothing in practice. A
+  // value that does not survive JSON (undefined, or something a mock handed
+  // back) is passed through as-is rather than failing the call.
+  const toRealm = (value: unknown): unknown => {
+    if (value === undefined || value === null || typeof value !== "object") return value;
+    try {
+      const s = JSON.stringify(value);
+      return s === undefined ? value : freshParse(s);
+    } catch {
+      return value;
+    }
+  };
+
+  const timeoutMs = Math.min(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS);
+  // Set by the wall-clock timer. A timed-out script is only abandoned, not
+  // stopped -- its async chain keeps running -- so without this gate it went
+  // on issuing aws.* calls after the tool had already reported the timeout
+  // (measured: 8 more resource.delete calls after a 250ms timeout). Once set,
+  // every bridge entry rejects before reaching its handler. `settled` is the
+  // same gate for every other way runScript ends -- including vm's own
+  // synchronous-layer timeout, which does not go through the timer -- since
+  // nobody is awaiting the script any more and its result is already out.
+  let timedOut = false;
+  let settled = false;
 
   // Bridge handlers throw host-realm Error instances (created in `unwrap`
   // above, or anywhere else inside the bridge that uses `new Error(...)`).
@@ -517,8 +602,18 @@ export async function runScript(
   const wrapForRealm =
     <Args extends unknown[], R>(fn: (...args: Args) => Promise<R>): ((...args: Args) => Promise<R>) =>
     async (...args: Args) => {
+      if (timedOut) {
+        throw new fresh.Error(
+          `aws_script timed out after ${timeoutMs}ms; this aws.* call was not started. A timed-out script cannot issue new AWS calls.`,
+        );
+      }
+      if (settled) {
+        throw new fresh.Error(
+          "aws_script has already finished (returned, threw, or timed out); this aws.* call was not started.",
+        );
+      }
       try {
-        return await fn(...args);
+        return toRealm(await fn(...args)) as R;
       } catch (err) {
         if (err instanceof Error) {
           const out = new fresh.Error(err.message);
@@ -583,7 +678,6 @@ export async function runScript(
     globalThis: undefined,
   });
 
-  const timeoutMs = Math.min(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS);
   const wrappedSource = `(async () => {\n${opts.code}\n})()`;
 
   // Two-layer timeout, with a hole between the layers that nothing here
@@ -623,6 +717,7 @@ export async function runScript(
     // Milliseconds, the unit timeoutMs is given in and the one vm's own
     // sync-layer message uses: rounding to seconds reported "0s" for any
     // timeoutMs under 500.
+    timedOut = true;
     timeoutReject(new Error(`Script timed out after ${timeoutMs}ms. Raise timeoutMs or trim the script.`));
   }, timeoutMs);
   timer.unref();
@@ -654,6 +749,7 @@ export async function runScript(
     }
     throw err;
   } finally {
+    settled = true;
     timers.clearTimeout(timer);
   }
 }
@@ -692,7 +788,7 @@ export const scriptTools: readonly Tool[] = [
         .max(MAX_TIMEOUT_MS)
         .optional()
         .describe(
-          `Wall-clock timeout in milliseconds. Default ${DEFAULT_TIMEOUT_MS}; max ${MAX_TIMEOUT_MS}. Best-effort: it fires on synchronous spin BEFORE the first await, and on async wall-clock once the script has yielded. It does NOT fire on a synchronous loop placed after an await, nor on a loop of awaits with no real I/O behind them (e.g. 'while (!done) await null' -- microtasks starve the timer the same way) -- either holds the thread, so the timer never runs and the call hangs until the process is restarted. Keep post-await work non-blocking, and do not busy-wait: there is no sleep to await. On timeout the script stops being awaited and the tool returns an error (with the console lines captured so far), but any aws.* call already in flight is NOT cancelled -- it continues until its own per-call timeout (default 60s). Plan retries accordingly: a script that timed out mid 'resource.delete' may have completed the delete; re-issuing the same script can double-mutate.`,
+          `Wall-clock timeout in milliseconds. Default ${DEFAULT_TIMEOUT_MS}; max ${MAX_TIMEOUT_MS}. Best-effort: it fires on synchronous spin BEFORE the first await, and on async wall-clock once the script has yielded. It does NOT fire on a synchronous loop placed after an await, nor on a loop of awaits with no real I/O behind them (e.g. 'while (!done) await null' -- microtasks starve the timer the same way) -- either holds the thread, so the timer never runs and the call hangs until the process is restarted. Keep post-await work non-blocking, and do not busy-wait: there is no sleep to await. On timeout the tool returns an error (with the console lines captured so far) and every LATER aws.* call from the script rejects without being issued, but the script's own code is not killed, and any aws.* call already in flight is NOT cancelled -- it continues until its own per-call timeout (default 60s); an aws.paginateAll in flight keeps fetching its remaining pages. Plan retries accordingly: a script that timed out mid 'resource.delete' may have completed the delete; re-issuing the same script can double-mutate.`,
         ),
     }),
     handler: async (input: unknown): Promise<ToolResult> => {
@@ -701,10 +797,16 @@ export const scriptTools: readonly Tool[] = [
         const r = await runScript({ code: i.code, timeoutMs: i.timeoutMs });
         // index.ts JSON.stringifies the whole response, so a BigInt or a cycle
         // in the returned value used to throw THERE, surfacing as a generic
-        // handler error with every captured log line gone. Check it here, once,
-        // and fail with a message that names the problem and keeps the logs.
+        // handler error with every captured log line gone. Serialize it here,
+        // exactly once, and fail with a message that names the problem and
+        // keeps the logs. The parsed copy is what goes out: plain host-realm
+        // data, so index.ts's second stringify no longer re-runs the script's
+        // getters / toJSON / Proxy traps (outside the timeout, possibly with a
+        // different answer), and nothing returned holds a sandbox reference.
+        let result: unknown;
         try {
-          JSON.stringify(r.data);
+          const serialized = JSON.stringify(r.data);
+          result = serialized === undefined ? undefined : JSON.parse(serialized);
         } catch (err) {
           const why = err instanceof Error ? err.message : String(err);
           return {
@@ -719,7 +821,7 @@ export const scriptTools: readonly Tool[] = [
         return {
           ok: true,
           data: {
-            result: r.data,
+            result,
             logs: r.logs,
             truncatedLogs: r.truncatedLogs,
             durationMs: r.durationMs,

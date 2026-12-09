@@ -961,6 +961,33 @@ describe("aws_iam_simulate request bounds", () => {
     assert.match(r.error ?? "", /Too many resources: 51 requested, max 50/);
   });
 
+  it("rejects more than 50 actions at the handler too, before any spawn", async () => {
+    const actions = Array.from({ length: 51 }, (_, n) => `s3:Action${n}`);
+    const r = await tool.handler({ principalArn: "arn:aws:iam::123456789012:user/jeff", actions } as never);
+    assert.equal(r.ok, false, "handler must agree with the schema");
+    assert.match(r.error ?? "", /Too many actions: 51 requested, max 50/);
+  });
+
+  it("caps principalArn at 2048 chars and never echoes the whole value", async () => {
+    const principalArn = `arn:aws:iam::123456789012:role/${"a".repeat(3000)}`;
+    assert.equal(
+      tool.inputSchema.safeParse({ principalArn, actions: ["s3:GetObject"] }).success,
+      false,
+      "the schema rejects an over-long principalArn",
+    );
+    const r = await tool.handler({ principalArn, actions: ["s3:GetObject"] } as never);
+    assert.equal(r.ok, false);
+    assert.match(r.error ?? "", /Must be at most 2048 chars/);
+    assert.ok((r.error ?? "").length < 300, `the error must not echo the 3000-char value, got ${r.error?.length}`);
+
+    // The shape-check message is sliced too, for a value under the cap.
+    const bad = `not-an-arn-${"x".repeat(2000)}`;
+    const r2 = await tool.handler({ principalArn: bad, actions: ["s3:GetObject"] } as never);
+    assert.equal(r2.ok, false);
+    assert.match(r2.error ?? "", /Invalid principalArn/);
+    assert.ok((r2.error ?? "").length < 400, `the shape error must quote a slice, got ${r2.error?.length}`);
+  });
+
   it("sends a large request within the count caps to the CLI instead of refusing it", async () => {
     // 50 resources is legal by count, and at ~2000 chars each the serialized
     // --cli-input-json is ~100 KB. A former byte guard refused anything over
@@ -1091,6 +1118,50 @@ describe("aws_iam_simulate pagination -- merged first call and resume", () => {
     assert.equal(data.hasMore, false, "IsTruncated:false with no Marker is the end of the batch");
     assert.equal(data.marker, null);
     assert.equal(data.results[0].action, "s3:PutObject");
+  });
+
+  it("does not claim hasMore without a cursor: IsTruncated with no Marker becomes a warning", async () => {
+    // A one-off shim rather than a fake-aws scenario: it only has to print one
+    // malformed page.
+    const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const dir = mkdtempSync(join(tmpdir(), "aws-mcp-iam-trunc-"));
+    const shim = join(dir, "shim.mjs");
+    const page = {
+      EvaluationResults: [{ EvalActionName: "s3:GetObject", EvalResourceName: "*", EvalDecision: "allowed" }],
+      IsTruncated: true,
+    };
+    writeFileSync(shim, `process.stdout.write(${JSON.stringify(JSON.stringify(page))});\n`);
+    const prevPrefix = process.env.AWS_MCP_TEST_AWS_PREFIX_ARGS;
+    process.env.AWS_MCP_TEST_AWS_PREFIX_ARGS = JSON.stringify([shim]);
+    try {
+      const r = await tool.handler({
+        principalArn: "arn:aws:iam::123456789012:user/jeff",
+        actions: ["s3:GetObject"],
+        marker: "resume-me",
+      } as never);
+      assert.equal(r.ok, true, r.error);
+      const data = r.data as { hasMore: boolean; marker: string | null; warning?: string };
+      assert.equal(data.hasMore, false, "no cursor means nothing the caller can resume");
+      assert.equal(data.marker, null);
+      assert.match(data.warning ?? "", /IsTruncated: true but returned no Marker/);
+    } finally {
+      if (prevPrefix === undefined) delete process.env.AWS_MCP_TEST_AWS_PREFIX_ARGS;
+      else process.env.AWS_MCP_TEST_AWS_PREFIX_ARGS = prevPrefix;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("carries no warning on a well-formed truncated page", async () => {
+    process.env.AWS_MCP_FAKE_SCENARIO = "iam_simulate_truncated";
+    const r = await tool.handler({
+      principalArn: "arn:aws:iam::123456789012:user/jeff",
+      actions: ["s3:GetObject", "s3:DeleteObject", "s3:PutObject"],
+      resources: ["arn:aws:s3:::my-bucket/*"],
+      marker: "obs2-iam-marker-page2==",
+    } as never);
+    assert.equal(r.ok, true);
+    assert.equal(Object.hasOwn(r.data as object, "warning"), false);
   });
 
   it("forwards `marker` to the CLI as PascalCase Marker inside --cli-input-json", async () => {

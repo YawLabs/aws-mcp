@@ -4,7 +4,14 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { runAwsCall } from "../aws-cli.js";
 import { _resetSession } from "../session.js";
-import { clampMaxItems, extractNextToken, paginateTools, wrapQueryForPagination } from "./paginate.js";
+import {
+  clampMaxItems,
+  extractNextToken,
+  MAX_PAGINATE_QUERY_LENGTH,
+  PAGINATION_QUERY_OVERHEAD,
+  paginateTools,
+  wrapQueryForPagination,
+} from "./paginate.js";
 import { validateCursorToken } from "./resource.js";
 
 const tool = paginateTools.find((t) => t.name === "aws_paginate");
@@ -105,6 +112,19 @@ describe("aws_paginate handler — startingToken validation (no spawn)", () => {
     })) as { ok: boolean; error?: string };
     assert.equal(r.ok, false);
     assert.match(r.error ?? "", /Invalid startingToken/);
+  });
+
+  it("reports an over-long query by the caller's own length, not the wrapped one", async () => {
+    const q = `a${"b".repeat(MAX_PAGINATE_QUERY_LENGTH)}`; // one over the cap
+    const r = await tool.handler({ service: "s3api", operation: "list-buckets", query: q });
+    assert.equal(r.ok, false);
+    assert.equal(r.errorKind, "bad_input");
+    assert.match(r.error ?? "", new RegExp(`\\(${q.length} chars; max ${MAX_PAGINATE_QUERY_LENGTH} `));
+    assert.doesNotMatch(r.error ?? "", new RegExp(`${q.length + PAGINATION_QUERY_OVERHEAD} chars`));
+  });
+
+  it("the wrapper overhead and cap add up to runAwsCall's 2048-char --query limit", () => {
+    assert.equal(wrapQueryForPagination("x".repeat(MAX_PAGINATE_QUERY_LENGTH)).length, 2048);
   });
 
   it("accepts a long (>128 char) startingToken -- real cursors are base64 blobs", () => {
@@ -405,6 +425,25 @@ describe("aws_paginate handler — end-to-end via AWS_MCP_TEST_AWS_* env overrid
     delete process.env.AWS_MCP_FAKE_SCENARIO;
     _resetSession();
   };
+
+  it("forwards the MCP cancellation signal to runAwsCall", async () => {
+    beforeEachEnv();
+    try {
+      // A scenario that would succeed: only a forwarded, already-aborted signal
+      // can turn this into `cancelled` (runAwsCall checks it before spawning).
+      process.env.AWS_MCP_FAKE_SCENARIO = "paginate_has_more";
+      const ac = new AbortController();
+      ac.abort();
+      const r = await tool.handler(
+        { service: "s3api", operation: "list-objects-v2", params: { Bucket: "b" } },
+        { reportProgress: () => {}, signal: ac.signal },
+      );
+      assert.equal(r.ok, false);
+      assert.equal(r.errorKind, "cancelled");
+    } finally {
+      afterEachEnv();
+    }
+  });
 
   it("handler wraps the user query, parses the wrapped response, and surfaces unwrapped items + nextToken", async () => {
     beforeEachEnv();

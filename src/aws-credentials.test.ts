@@ -871,6 +871,46 @@ describe("upsertProfileIntoText header matching (regression)", () => {
   });
 });
 
+describe("upsertProfileIntoText -- configparser fidelity (colon delimiter, untrimmed headers)", () => {
+  it("replaces `key: value` lines in place instead of appending duplicates", () => {
+    // RawConfigParser accepts `:` as well as `=`; an appended second copy of a
+    // key is a DuplicateOptionError that breaks every CLI call.
+    const text =
+      "[mcp-dev]\naws_access_key_id: AKIAOLD\naws_secret_access_key:OLDSECRET\naws_session_token: IQoJb3JpZ2luX2VjEOLD==\nregion: us-east-1\n";
+    const out = upsertProfileIntoText(text, "mcp-dev", CREDS);
+    for (const key of ["aws_access_key_id", "aws_secret_access_key", "aws_session_token"]) {
+      assert.equal(out.match(new RegExp(`^${key}\\s*[=:]`, "gm"))?.length, 1, `${key} once: ${JSON.stringify(out)}`);
+    }
+    assert.ok(!out.includes("OLD"), `stale credentials must not survive: ${JSON.stringify(out)}`);
+    assert.ok(out.includes("aws_session_token = token-new-1"));
+    assert.ok(out.includes("region: us-east-1"), "an unmanaged colon line passes through verbatim");
+  });
+
+  it("splits at the EARLIEST of '=' and ':' (a colon inside the value is not the delimiter)", () => {
+    const out = upsertProfileIntoText("[mcp-dev]\naws_session_token = IQo:x==\n", "mcp-dev", CREDS);
+    assert.equal(
+      out,
+      "[mcp-dev]\naws_session_token = token-new-1\naws_access_key_id = AKIA-NEW-1\naws_secret_access_key = secret-new-1\n",
+    );
+  });
+
+  it("prefers the exact header when both `[ mcp-dev ]` and `[mcp-dev]` exist", () => {
+    // configparser does not trim: these are two sections. Rewriting the spaced
+    // one to `[mcp-dev]` would be a DuplicateSectionError.
+    const text =
+      "[ mcp-dev ]\naws_access_key_id = SPACED\n\n[mcp-dev]\naws_access_key_id = OLD\naws_secret_access_key = OLD\naws_session_token = OLD\n";
+    const out = upsertProfileIntoText(text, "mcp-dev", CREDS);
+    assert.deepEqual(out.match(/^\[.*\]$/gm), ["[ mcp-dev ]", "[mcp-dev]"]);
+    assert.ok(out.includes("aws_access_key_id = SPACED"), "the spaced section is not ours to touch");
+    assert.ok(!out.includes("OLD"));
+    assert.ok(
+      out.endsWith(
+        "[mcp-dev]\naws_access_key_id = AKIA-NEW-1\naws_secret_access_key = secret-new-1\naws_session_token = token-new-1\n",
+      ),
+    );
+  });
+});
+
 describe("upsertProfile — trailing-whitespace header, through the real file path", () => {
   // The sectionName fix is in the pure function, but the bug's real-world
   // consequence lands in ~/.aws/credentials: a SECOND [mcp-dev] section

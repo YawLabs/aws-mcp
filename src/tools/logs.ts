@@ -136,9 +136,41 @@ export function resolveTime(input: string, now: number): Date | null {
   }
   if (BARE_NUMBER_RE.test(input)) return null;
   if (!ISO_DATE_ONLY_RE.test(input) && !ISO_DATE_TIME_RE.test(input)) return null;
+  if (!hasValidIsoComponents(input)) return null;
   const t = new Date(input);
   if (Number.isNaN(t.getTime())) return null;
   return t;
+}
+
+// Leading Y-M-D, optional hh:mm[:ss], optional +/-hh[:]mm offset. Only run after
+// one of the shape regexes above matched, so it just pulls the numbers out.
+const ISO_COMPONENTS_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(?:[Zz]|[+-](\d{2}):?(\d{2})))?$/;
+
+/**
+ * Range-check the calendar and clock components. V8's Date parser rolls an
+ * impossible value over instead of rejecting it -- "2026-02-30" becomes March 2
+ * and "T24:00:00Z" the next day's midnight -- so a typo silently moves the
+ * window. Day-of-month is checked against the month's real length (leap years
+ * included); hour must be 0-23, minute and second 0-59, offset hour 0-23.
+ */
+function hasValidIsoComponents(input: string): boolean {
+  const m = ISO_COMPONENTS_RE.exec(input);
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (month < 1 || month > 12 || day < 1) return false;
+  // Computed by hand rather than via Date.UTC, which maps years 0-99 to 1900-1999.
+  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const daysInMonth = month === 2 ? (leap ? 29 : 28) : [4, 6, 9, 11].includes(month) ? 30 : 31;
+  if (day > daysInMonth) return false;
+  if (m[4] !== undefined) {
+    if (Number(m[4]) > 23 || Number(m[5]) > 59) return false;
+    if (m[6] !== undefined && Number(m[6]) > 59) return false;
+  }
+  if (m[7] !== undefined && (Number(m[7]) > 23 || Number(m[8]) > 59)) return false;
+  return true;
 }
 
 // A busy group returns tens of thousands of events in an hour, and nothing between
@@ -608,6 +640,10 @@ const DEFAULT_QUERY_POLL_INTERVAL_MS = 2_000;
 const QUERY_MIN_MAX_WAIT_MS = 1_000;
 const QUERY_MAX_MAX_WAIT_MS = 15 * 60_000;
 const DEFAULT_QUERY_MAX_WAIT_MS = 2 * 60_000;
+// runAwsCall's default per-call timeout (aws-cli.ts DEFAULT_TIMEOUT_MS, not
+// exported). Needed here only so a poll with no caller timeoutMs can still be
+// clamped to the remaining wait budget.
+const DEFAULT_AWS_CALL_TIMEOUT_MS = 60_000;
 // Cost guard, not a correctness one. Insights bills by uncompressed bytes
 // SCANNED, so unlike every other bound in this file a fat-fingered window here
 // spends money rather than a wasted call: '520w' across 50 log groups is a
@@ -655,8 +691,16 @@ export function isValidQueryId(id: string): boolean {
  * no path in this file calls StopQuery. See the decision recorded on the
  * cancelled arm of pollQueryUntilTerminal.
  */
-function queryResumeHint(queryId: string): string {
-  return `The query keeps running server-side -- this tool never stops it -- and its results stay retrievable for 7 days: call aws_call with service='logs', operation='get-query-results', params={queryId: '${queryId}'} to collect them, or operation='stop-query' with the same queryId to abandon it and free the concurrency slot (AWS allows 100 concurrent Logs Insights queries per account).`;
+function queryResumeHint(queryId: string, overrides: { profile?: string; region?: string } = {}): string {
+  // A query lives in one account and region. When the original call overrode
+  // either, the aws_call that collects it has to repeat the override, or it asks
+  // the session default for a queryId that does not exist there.
+  const extra = [
+    overrides.profile !== undefined ? `profile='${overrides.profile}'` : null,
+    overrides.region !== undefined ? `region='${overrides.region}'` : null,
+  ].filter((x): x is string => x !== null);
+  const scope = extra.length > 0 ? `, ${extra.join(", ")}` : "";
+  return `The query keeps running server-side -- this tool never stops it -- and its results stay retrievable for 7 days: call aws_call with service='logs', operation='get-query-results', params={queryId: '${queryId}'}${scope} to collect them, or operation='stop-query' with the same queryId${extra.length > 0 ? ` (and ${extra.join(", ")})` : ""} to abandon it and free the concurrency slot (AWS allows 100 concurrent Logs Insights queries per account).`;
 }
 
 /**
@@ -814,7 +858,7 @@ export async function pollQueryUntilTerminal(
         commandArgv: lastCommandArgv,
         attempts,
         elapsedMs: elapsed,
-        error: `Cancelled by the client after ${Math.round(elapsed / 1000)}s and ${attempts} poll(s) (last status: ${lastStatus ?? "unknown"}). Polling stopped; the CloudWatch Logs Insights query itself was NOT cancelled. ${queryResumeHint(opts.queryId)}`,
+        error: `Cancelled by the client after ${Math.round(elapsed / 1000)}s and ${attempts} poll(s) (last status: ${lastStatus ?? "unknown"}). Polling stopped; the CloudWatch Logs Insights query itself was NOT cancelled. ${queryResumeHint(opts.queryId, { profile: opts.profile, region: opts.region })}`,
       };
     }
     if (attempts > 0 && Date.now() - start >= opts.maxWaitMs) {
@@ -827,17 +871,25 @@ export async function pollQueryUntilTerminal(
         commandArgv: lastCommandArgv,
         attempts,
         elapsedMs: elapsed,
-        error: `Polled for ${Math.round(elapsed / 1000)}s over ${attempts} attempt(s) without the query reaching a terminal status (last status: ${lastStatus ?? "unknown"}). This is this tool's maxWaitMs, not AWS's -- AWS gives a query 60 minutes. Raise maxWaitMs, or narrow the time range / add a filter so the query scans less. ${queryResumeHint(opts.queryId)}`,
+        error: `Polled for ${Math.round(elapsed / 1000)}s over ${attempts} attempt(s) without the query reaching a terminal status (last status: ${lastStatus ?? "unknown"}). This is this tool's maxWaitMs, not AWS's -- AWS gives a query 60 minutes. Raise maxWaitMs, or narrow the time range / add a filter so the query scans less. ${queryResumeHint(opts.queryId, { profile: opts.profile, region: opts.region })}`,
       };
     }
     attempts++;
+    // A poll can never outlive the wait budget: clamp the per-call timeout to
+    // what remains of maxWaitMs (runAwsCall's own default applies when the
+    // caller set none, so clamp that too). The first poll always gets at least
+    // the full budget's worth.
+    const remainingMs = Math.max(1, opts.maxWaitMs - (Date.now() - start));
     const result = await awsCall({
       service: "logs",
       operation: "get-query-results",
       profile: opts.profile,
       region: opts.region,
-      timeoutMs: opts.timeoutMs,
+      timeoutMs: Math.min(opts.timeoutMs ?? DEFAULT_AWS_CALL_TIMEOUT_MS, remainingMs),
       outputFormat: "json",
+      // A cancel kills the in-flight poll; the loop's top check then builds the
+      // cancelled result. The query itself keeps running either way.
+      signal: opts.ctx?.signal,
       // extraFlags, not params: a queryId carries no secret, and keeping it out
       // of --cli-input-json keeps it VISIBLE in the `command` field that
       // redactDisplayArgs would otherwise stub out -- it is the one value a
@@ -908,7 +960,13 @@ export async function pollQueryUntilTerminal(
  * no errorMessage member), so each branch says what the status MEANS rather
  * than inventing a cause.
  */
-function terminalQueryFailure(status: string | null, queryId: string, attempts: number, elapsedMs: number): string {
+function terminalQueryFailure(
+  status: string | null,
+  queryId: string,
+  attempts: number,
+  elapsedMs: number,
+  overrides: { profile?: string; region?: string } = {},
+): string {
   const where = ` (queryId '${queryId}', ${attempts} poll(s), ${Math.round(elapsedMs / 1000)}s)`;
   switch (status) {
     case "Failed":
@@ -920,9 +978,9 @@ function terminalQueryFailure(status: string | null, queryId: string, attempts: 
     case "Unknown":
       return `The query reported status 'Unknown'${where}. AWS documents the value but no transition out of it, so this tool treats it as terminal rather than polling a status that cannot progress. Re-run the query; if it recurs, inspect it with 'aws_call' operation='describe-queries'.`;
     case null:
-      return `GetQueryResults returned no 'status' field${where}. The response is malformed, so polling stopped rather than waiting on a status that may never arrive. ${queryResumeHint(queryId)}`;
+      return `GetQueryResults returned no 'status' field${where}. The response is malformed, so polling stopped rather than waiting on a status that may never arrive. ${queryResumeHint(queryId, overrides)}`;
     default:
-      return `The query reached an unrecognized terminal status '${status}'${where}. Anything outside Scheduled/Running is treated as done, so a status AWS adds after this release lands here instead of spinning until maxWaitMs. ${queryResumeHint(queryId)}`;
+      return `The query reached an unrecognized terminal status '${status}'${where}. Anything outside Scheduled/Running is treated as done, so a status AWS adds after this release lands here instead of spinning until maxWaitMs. ${queryResumeHint(queryId, overrides)}`;
   }
 }
 
@@ -989,7 +1047,7 @@ export const logsTools: readonly Tool[] = [
           "Timeout in milliseconds per aws CLI call (at most two per tool call). Default 60000 (60s). Raise for large windows.",
         ),
     }),
-    handler: async (input: unknown): Promise<ToolResult> => {
+    handler: async (input: unknown, ctx?: ToolContext): Promise<ToolResult> => {
       const i = input as {
         logGroupName: string;
         since?: string;
@@ -1127,6 +1185,8 @@ export const logsTools: readonly Tool[] = [
           region: i.region,
           timeoutMs: i.timeoutMs,
           outputFormat: "json",
+          // A client cancel kills the read instead of letting it run to timeoutMs.
+          signal: ctx?.signal,
           query: buildTailQuery(mode, maxEvents),
           params: params(mode === "newest-first"),
           extraFlags:
@@ -1485,6 +1545,10 @@ export const logsTools: readonly Tool[] = [
         region: i.region,
         timeoutMs: i.timeoutMs,
         outputFormat: "json",
+        // A cancel before StartQuery returns kills the call. If AWS had already
+        // started the query by then, the queryId is lost with the response --
+        // the same outcome as a client that disconnects mid-call.
+        signal: ctx?.signal,
         params,
       });
       if (!started.ok) {
@@ -1569,7 +1633,7 @@ export const logsTools: readonly Tool[] = [
           polled.suggestion && !underlying.includes(polled.suggestion) ? `\n\nSuggestion: ${polled.suggestion}` : "";
         return {
           ok: false,
-          error: `${prefix} ${queryResumeHint(queryId)} Underlying error: ${underlying}${remedy}`,
+          error: `${prefix} ${queryResumeHint(queryId, { profile: i.profile, region: i.region })} Underlying error: ${underlying}${remedy}`,
           // The kind is already in hand -- `isAuthKind` above reads it -- and the
           // arm rewrites `error` wholesale, so without forwarding it the caller's
           // only classification signal is the prose we just replaced.
@@ -1581,7 +1645,13 @@ export const logsTools: readonly Tool[] = [
 
       const body = polled.body ?? {};
       if (polled.status !== "Complete") {
-        return { ok: false, error: terminalQueryFailure(polled.status, queryId, polled.attempts, polled.elapsedMs) };
+        return {
+          ok: false,
+          error: terminalQueryFailure(polled.status, queryId, polled.attempts, polled.elapsedMs, {
+            profile: i.profile,
+            region: i.region,
+          }),
+        };
       }
 
       const { rows, fields } = flattenQueryRows(body.results);
@@ -1620,10 +1690,16 @@ export const logsTools: readonly Tool[] = [
           rows,
           rowCount: rows.length,
           statistics,
-          // `limit` bounds what the query RETURNS, not what it matched. Landing
-          // exactly on it is the only local signal that more matched than came
-          // back; statistics.recordsMatched carries the real count.
-          truncated: rows.length >= limit,
+          // `limit` bounds what the query RETURNS, not what it matched, so
+          // nothing below `limit` rows is ever clipped. At `limit`, a numeric
+          // statistics.recordsMatched settles it: a query that matched exactly
+          // `limit` records came back whole. Without that count, landing on
+          // `limit` is the only local signal. recordsMatched is NOT compared on
+          // its own: for a stats/aggregation query it counts input records, so
+          // 12 aggregate rows over 50000 matches would read as truncated.
+          truncated:
+            rows.length >= limit &&
+            (typeof statistics?.recordsMatched !== "number" || statistics.recordsMatched > rows.length),
           polled: { attempts: polled.attempts, elapsedMs: polled.elapsedMs },
         },
       };

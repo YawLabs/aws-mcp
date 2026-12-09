@@ -24,9 +24,10 @@ export interface ToolResult {
    * worker that threw. Importing the union would also point this module at
    * aws-cli.ts, which nothing else here needs.
    *
-   * Set ONLY where the handler already holds a classified kind. A handler that
-   * fails its own input validation leaves this unset rather than inventing a
-   * value, so an ABSENT errorKind means "unclassified" -- never "nonzero_exit".
+   * Set where the handler holds a classified kind: a CLI failure's own kind, or
+   * "bad_input" for the handler's own input validation (the SSO, session and
+   * assume tools all do this). An ABSENT errorKind means "unclassified" --
+   * never "nonzero_exit".
    */
   errorKind?: string;
   /**

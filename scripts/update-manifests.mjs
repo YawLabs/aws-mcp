@@ -5,9 +5,10 @@
 //
 // Everything repo-specific is DERIVED from package.json (command name, repo
 // slug, license, description), so this script is copy-paste across @yawlabs/*
-// servers -- only the sibling-repo dirs are flags. Mirrors the Yaw Terminal
-// release.sh pattern: the manifest repos are checked out next to this one and
-// pushed with the gh_woods SSH key -- no CI cross-repo token. There is no CI
+// servers -- only the sibling-repo dirs are flags. The manifest repos are
+// checked out next to this one and pushed with the gh_woods SSH key (the Yaw
+// Terminal release pattern; this repo's own release.sh uses the ambient git
+// remote auth instead) -- no CI cross-repo token. There is no CI
 // and no release.yml: the binaries are built and staged by hand
 // (build-binary-oam.mjs, stage-release-asset.mjs), and nothing uploads them, so
 // this only works for a release whose assets were uploaded manually -- current
@@ -214,8 +215,9 @@ function main() {
   console.log(`wrote ${scoopPath}`);
   console.log(`wrote ${formulaPath}`);
 
-  // 5. Commit + push (SSH gh_woods, like release.sh) only with --push.
-  const SSH = "ssh -i ~/.ssh/gh_woods -o IdentitiesOnly=yes";
+  // 5. Commit + push (SSH gh_woods) only with --push. BatchMode=yes so a
+  // missing or rejected key fails fast instead of hanging on a prompt.
+  const SSH = "ssh -i ~/.ssh/gh_woods -o IdentitiesOnly=yes -o BatchMode=yes";
   function commitPush(dir, file, msg) {
     const git = (...a) =>
       execFileSync("git", ["-C", dir, ...a], { stdio: "inherit", env: { ...process.env, GIT_SSH_COMMAND: SSH } });
@@ -223,7 +225,20 @@ function main() {
     // then rebase onto origin to pick up any upstream changes, then push.
     // pull --rebase BEFORE the write would fail on a dirty tree.
     git("add", file);
-    git("commit", "-m", msg);
+    // Nothing staged means an earlier --push run already committed this exact
+    // manifest (e.g. it pushed scoop-yaw, then failed on homebrew-yaw). Skip the
+    // commit -- `git commit` would exit 1 on nothing to commit and stop the
+    // rerun before it reached the second repo -- but still pull + push, in case
+    // that earlier run committed and never pushed.
+    let staged = true;
+    try {
+      execFileSync("git", ["-C", dir, "diff", "--cached", "--quiet", "--", file], { stdio: "ignore" });
+      staged = false;
+    } catch (err) {
+      if (err.status !== 1) throw err;
+    }
+    if (staged) git("commit", "-m", msg);
+    else console.log(`${dir}: ${file} already committed -- skipping the commit`);
     git("pull", "--rebase", "origin", "main");
     git("push", "origin", "main");
   }

@@ -43,9 +43,10 @@ type SessionData = {
 
 describe("aws_session_set", () => {
   it("errors when neither profile nor region is provided", async () => {
-    const r = (await setTool.handler({})) as { ok: boolean; error?: string };
+    const r = (await setTool.handler({})) as { ok: boolean; error?: string; errorKind?: string };
     assert.equal(r.ok, false);
     assert.match(r.error ?? "", /Nothing to set/);
+    assert.equal(r.errorKind, "bad_input");
   });
 
   it("sets profile and returns new state with source='session'", async () => {
@@ -77,9 +78,10 @@ describe("aws_session_set", () => {
   });
 
   it("rejects empty-string profile via underlying validator", async () => {
-    const r = (await setTool.handler({ profile: "" })) as { ok: boolean; error?: string };
+    const r = (await setTool.handler({ profile: "" })) as { ok: boolean; error?: string; errorKind?: string };
     assert.equal(r.ok, false);
     assert.match(r.error ?? "", /cannot be empty/);
+    assert.equal(r.errorKind, "bad_input");
   });
 
   it("rejects whitespace-only region", async () => {
@@ -92,9 +94,11 @@ describe("aws_session_set", () => {
     const r = (await setTool.handler({ profile: "prod", region: "US_WEST_2!" })) as {
       ok: boolean;
       error?: string;
+      errorKind?: string;
     };
     assert.equal(r.ok, false);
     assert.match(r.error ?? "", /Invalid region/);
+    assert.equal(r.errorKind, "bad_input");
     // The valid profile must NOT have been applied -- otherwise the ok:false
     // response would lie about leaving session state unchanged.
     const state = (await getTool.handler({})) as { data: SessionData };
