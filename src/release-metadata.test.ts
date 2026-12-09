@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -332,6 +333,103 @@ describe("release.sh pre-flight and supply chain", () => {
     assert.equal(accepted("ghp_AbC123xyz"), true);
     for (const bad of ["", "ghp_", "ghp_AbC123\r", "ghp_AbC 123", "gho_AbC123", "github_pat_AbC123", "xghp_AbC123"]) {
       assert.equal(accepted(bad), false, JSON.stringify(bad));
+    }
+  });
+});
+
+describe("release.sh resume after the push", () => {
+  const releaseSh = readFileSync(resolve(repoRoot, "release.sh"), "utf-8");
+  const fnSource = (name: string) => {
+    const fn = new RegExp(`^${name}\\(\\) \\{\\n[\\s\\S]*?\\n\\}$`, "m").exec(releaseSh)?.[0];
+    assert.ok(fn, `${name}() not found in release.sh`);
+    return fn;
+  };
+
+  it("needs only origin/main to contain HEAD once v$VERSION is on origin at HEAD, and skips the push", () => {
+    // A resume after the push, with origin/main moved on past the release
+    // commit, used to fail "HEAD does not contain origin/main" -- and pulling
+    // moved HEAD off the tag, so step 4's tag-at-HEAD check refused instead.
+    assert.match(
+      releaseSh,
+      /if release_tag_pushed_at_head; then\n {4}if ! git merge-base --is-ancestor HEAD origin\/main; then/,
+    );
+    const fn = fnSource("assert_up_to_date_with_origin");
+    assert.ok(fn.indexOf("release_tag_pushed_at_head") < fn.indexOf("git merge-base --is-ancestor origin/main HEAD"));
+    // Called in the pre-flight, before anything changes.
+    const call = releaseSh.indexOf("\nassert_up_to_date_with_origin\n");
+    assert.ok(call >= 0 && call < releaseSh.indexOf('step 1 "Lint"'), "not called in the pre-flight");
+    // Step 4 re-reads the state and skips the push; every push is in the else branch.
+    assert.match(
+      releaseSh,
+      /^if release_tag_pushed_at_head && git merge-base --is-ancestor HEAD origin\/main; then\n {2}info "[^"]*nothing to push"\nelse\n {2}git push origin main --follow-tags\n/m,
+    );
+    const code = releaseSh
+      .split("\n")
+      .filter((line) => !line.trimStart().startsWith("#"))
+      .join("\n");
+    assert.equal([...code.matchAll(/^\s*git push /gm)].length, 1, "a push outside the resume guard");
+  });
+
+  it("release_tag_pushed_at_head and assert_up_to_date_with_origin behave against a real origin", (t) => {
+    const script = [
+      "set -e",
+      'fail() { echo "FAIL: $1"; exit 1; }',
+      fnSource("release_tag_pushed_at_head"),
+      fnSource("assert_up_to_date_with_origin"),
+      "VERSION=1.0.0",
+      'g() { git -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false -c tag.gpgsign=false "$@"; }',
+      'cd "$PROBE_ROOT"',
+      "git init -q --bare -b main origin.git",
+      "git init -q -b main work",
+      "cd work",
+      "git remote add origin ../origin.git",
+      "g commit -q --allow-empty -m one",
+      "git push -q origin main",
+      '(assert_up_to_date_with_origin) && echo "untagged-current:ok" || echo "untagged-current:refused"',
+      'release_tag_pushed_at_head && echo "untagged:pushed" || echo "untagged:no"',
+      "g tag -a v1.0.0 -m v1.0.0",
+      'release_tag_pushed_at_head && echo "local-tag:pushed" || echo "local-tag:no"',
+      "git push -q origin main --follow-tags",
+      'release_tag_pushed_at_head && echo "tagged:pushed" || echo "tagged:no"',
+      // origin/main moves on past the release commit.
+      "git clone -q -b main ../origin.git ../other",
+      "(cd ../other && g commit -q --allow-empty -m two && git push -q origin main)",
+      '(assert_up_to_date_with_origin) && echo "resume-behind:ok" || echo "resume-behind:refused"',
+      // Without the tag on origin, the same lag is refused.
+      "g tag -d v1.0.0 >/dev/null",
+      "git push -q origin :refs/tags/v1.0.0",
+      '(assert_up_to_date_with_origin) && echo "untagged-behind:ok" || echo "untagged-behind:refused"',
+      // A tag on origin whose commit never reached main.
+      "g commit -q --allow-empty -m stray",
+      "g tag -a v1.0.0 -m v1.0.0",
+      "git push -q origin refs/tags/v1.0.0",
+      '(assert_up_to_date_with_origin) && echo "stray:ok" || echo "stray:refused"',
+    ].join("\n");
+    const root = mkdtempSync(join(tmpdir(), "aws-mcp-resume-"));
+    try {
+      const run = spawnSync("bash", ["-c", script], {
+        encoding: "utf-8",
+        env: { ...process.env, PROBE_ROOT: root.replaceAll("\\", "/"), GIT_TERMINAL_PROMPT: "0" },
+      });
+      if (run.error) {
+        t.skip("bash is not available");
+        return;
+      }
+      assert.equal(run.status, 0, run.stderr);
+      const results = run.stdout.split("\n").filter((l) => /^[a-z-]+:[a-z]+$/.test(l));
+      assert.deepEqual(results, [
+        "untagged-current:ok",
+        "untagged:no",
+        "local-tag:no",
+        "tagged:pushed",
+        "resume-behind:ok",
+        "untagged-behind:refused",
+        "stray:refused",
+      ]);
+      assert.match(run.stdout, /FAIL: HEAD does not contain origin\/main/);
+      assert.match(run.stdout, /FAIL: v1\.0\.0 is on origin at HEAD .*never landed on main/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

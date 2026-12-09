@@ -14,6 +14,8 @@
 # already done. A re-run requires a tree that is clean apart from the bump files
 # (package.json, package-lock.json, CHANGELOG.md, server.json) and a local tag,
 # if any, that points at HEAD -- otherwise it stops rather than guess.
+# A re-run whose tag already reached origin at HEAD pushes nothing, so it only
+# needs origin/main to contain HEAD, not the reverse.
 # =============================================================================
 
 set -euo pipefail
@@ -371,6 +373,41 @@ if [ "$RELEASE_BRANCH" != "main" ]; then
   fail "Releases are cut from main; HEAD is on ${RELEASE_BRANCH:-a detached HEAD}. Check out main and re-run."
 fi
 
+# HEAD must contain origin/main: a stale or diverged local main would be
+# rejected by step 4's push only AFTER the bump commit and tag exist locally,
+# leaving them to unwind before the re-run. Fetched fresh, never cached.
+#
+# The exception is a resume whose push already happened: v$VERSION exists
+# locally and on origin, as the same tag object, naming HEAD. Nothing will be
+# pushed then (step 4 skips the push), so origin/main moving on past the
+# release commit is harmless -- and requiring HEAD to contain it would make the
+# resume impossible, since pulling moves HEAD off the tag and step 4's
+# tag-at-HEAD check then refuses. That case only requires origin/main to
+# contain HEAD, i.e. the release commit really landed on main.
+# release_tag_pushed_at_head: the tag test above; reads git and origin on
+# every call. Called only in conditions (set -e does not apply there).
+release_tag_pushed_at_head() {
+  git rev-parse -q --verify "refs/tags/v${VERSION}" >/dev/null || return 1
+  [ "$(git rev-parse "v${VERSION}^{commit}")" = "$(git rev-parse HEAD)" ] || return 1
+  local origin_tag_sha
+  origin_tag_sha=$(git ls-remote --tags origin "refs/tags/v${VERSION}" 2>/dev/null | awk '{print $1}' || true)
+  [ -n "$origin_tag_sha" ] && [ "$origin_tag_sha" = "$(git rev-parse "refs/tags/v${VERSION}")" ]
+}
+assert_up_to_date_with_origin() {
+  git fetch --quiet origin main \
+    || fail "git fetch origin main failed -- cannot confirm HEAD contains origin/main. Fix remote access and re-run."
+  if release_tag_pushed_at_head; then
+    if ! git merge-base --is-ancestor HEAD origin/main; then
+      fail "v${VERSION} is on origin at HEAD ($(git rev-parse --short HEAD)), but origin/main ($(git rev-parse --short origin/main)) does not contain that commit -- the release commit never landed on main. Resolve that before re-running."
+    fi
+    return 0
+  fi
+  if ! git merge-base --is-ancestor origin/main HEAD; then
+    fail "HEAD does not contain origin/main ($(git rev-parse --short origin/main)) -- local main is behind or diverged. Pull/rebase first, then re-run."
+  fi
+}
+assert_up_to_date_with_origin
+
 CURRENT_VERSION=$(node -p "require('./package.json').version")
 # The version must move forward: equal is a resume of an interrupted run, lower
 # would publish a version below what package.json (and likely npm) already
@@ -631,7 +668,16 @@ if [ -n "$ORIGIN_TAG_SHA" ]; then
   fi
 fi
 
-git push origin main --follow-tags
+# Re-read here, not carried over from assert_up_to_date_with_origin: a resume
+# whose tag and commit are already on origin pushes nothing -- with origin/main
+# moved on past the release commit, `git push origin main` would be refused as
+# a non-fast-forward.
+if release_tag_pushed_at_head && git merge-base --is-ancestor HEAD origin/main; then
+  info "v${VERSION} and its commit are already on origin -- nothing to push"
+else
+  git push origin main --follow-tags
+  info "Pushed to origin"
+fi
 # --follow-tags skips a lightweight tag without a word, so confirm origin now
 # carries the tag -- the same object as the local one -- before npm publishes.
 ORIGIN_TAG_SHA=$(git ls-remote --tags origin "refs/tags/v${VERSION}" | awk '{print $1}')
@@ -640,7 +686,7 @@ if [ -z "$ORIGIN_TAG_SHA" ]; then
 elif [ "$ORIGIN_TAG_SHA" != "$(git rev-parse "v${VERSION}")" ]; then
   fail "origin's tag v${VERSION} is ${ORIGIN_TAG_SHA}, not the local $(git rev-parse "v${VERSION}") -- resolve the drift before re-running"
 fi
-info "Pushed to origin (tag v${VERSION} confirmed on origin)"
+info "Tag v${VERSION} confirmed on origin"
 
 step 5 "Publish to npm"
 # The workstation is the publisher (release.yml was removed at v1.3.2; there
