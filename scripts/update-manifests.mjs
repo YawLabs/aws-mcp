@@ -8,8 +8,8 @@
 // servers -- only the sibling-repo dirs are flags. The manifest repos are
 // checked out next to this one and pushed with the gh_woods SSH key (the Yaw
 // Terminal release pattern; this repo's own release.sh uses the ambient git
-// remote auth instead) -- no CI cross-repo token. There is no CI
-// and no release.yml: the binaries are built and staged by hand
+// remote auth instead) -- no CI cross-repo token. There is no CI: the
+// binaries are built and staged by hand
 // (build-binary-oam.mjs, stage-release-asset.mjs), and nothing uploads them, so
 // this only works for a release whose assets were uploaded manually -- current
 // releases have none.

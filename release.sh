@@ -689,8 +689,8 @@ fi
 info "Tag v${VERSION} confirmed on origin"
 
 step 5 "Publish to npm"
-# The workstation is the publisher (release.yml was removed at v1.3.2; there
-# is no CI publish path), with an EOTP retry for fresh WebAuthn sessions.
+# The workstation is the publisher (there is no CI publish path), with an
+# EOTP retry for fresh WebAuthn sessions.
 if npm_version_live; then PUBLISHED_VERSION="$VERSION"; else PUBLISHED_VERSION=""; fi
 if [ "$PUBLISHED_VERSION" = "$VERSION" ]; then
   info "v${VERSION} already published on npm — skipping"
@@ -1008,11 +1008,12 @@ else
     printf 'tarball=%s\nbinary=%s\n' "$MP_WANT" "$(mp_sha256 "$MP")" > "$MP_SIDECAR"
   fi
 
-  # OIDC auth (used by the old release.yml) only works inside Actions; locally
-  # we use a GitHub PAT via `login github`, which reads it from MCP_GITHUB_TOKEN
-  # (cmd/publisher/auth/github-at.go; present from v1.3.6 through the pinned v1.8.23) -- NOT `-token <PAT>`,
-  # which put the token on the command line where any process listing sees it. At login the registry
-  # reads the org roles this token can see, and grants io.github.YawLabs/* only
+  # The one auth path: a GitHub PAT via `login github`. With -token empty,
+  # mcp-publisher reads the token from MCP_GITHUB_TOKEN
+  # (cmd/publisher/auth/github-at.go, v1.3.6 through the pinned v1.8.23), so it
+  # is passed that way -- NOT `-token <PAT>`, which would put it on the command
+  # line where any process listing sees it. At login the registry reads the
+  # org roles this token can see, and grants io.github.YawLabs/* only
   # to a YawLabs org Owner (read:org lets it read them; so do repo, user,
   # write:org and admin:org). It enforces the grant only at publish: a token
   # that cannot read the roles still logs in, and the publish gets a 403.
