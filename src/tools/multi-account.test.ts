@@ -835,21 +835,34 @@ describe("aws_multi_account -- handler-level input guards", () => {
 
 describe("aws_multi_account -- source-profile cache warm-up", () => {
   it("runs the FIRST assume alone, then fans the rest out in parallel", async () => {
-    // A self-contained shim rather than a fake-aws scenario: it only needs to
-    // log when each assume starts and ends, hold it open long enough for an
-    // overlap to show, and mint something assumeRoleCredentials accepts.
+    // A self-contained shim rather than a fake-aws scenario: it logs when each
+    // assume starts and ends and mints something assumeRoleCredentials accepts.
+    // No fixed sleep decides the outcome (a 300 ms overlap window raced the
+    // parallel suite and flaked a release): the warm-up assume -- the first
+    // start, with no end logged yet -- finishes at once, and every later one
+    // WAITS until three assumes have started, i.e. until the warm-up plus two
+    // of the rest are in flight together. A serialized fan-out can never get
+    // there, so that waiter gives up after 10 s and logs "serialized".
     const dir = mkdtempSync(join(tmpdir(), "aws-mcp-warmup-"));
     const log = join(dir, "assumes.log");
     const shim = join(dir, "shim.mjs");
     writeFileSync(
       shim,
-      String.raw`import { appendFileSync } from "node:fs";
+      String.raw`import { appendFileSync, readFileSync } from "node:fs";
 const argv = process.argv.slice(2);
 if (argv[0] === "--version") { process.stdout.write("aws-cli/2.0.0\n"); process.exit(0); }
 if (argv[0] === "sts" && argv[1] === "assume-role") {
   const log = process.env.WARMUP_LOG;
   appendFileSync(log, "start\n");
-  await new Promise((r) => setTimeout(r, 300));
+  const events = () => readFileSync(log, "utf8").split(/\r?\n/).filter(Boolean);
+  const isWarmup = events().filter((e) => e === "start").length === 1 && !events().includes("end");
+  if (!isWarmup) {
+    const deadline = Date.now() + 10_000;
+    while (events().filter((e) => e === "start").length < 3) {
+      if (Date.now() > deadline) { appendFileSync(log, "serialized\n"); break; }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  }
   appendFileSync(log, "end\n");
   const Credentials = { AccessKeyId: "ASIAWARM", SecretAccessKey: "s", SessionToken: "t", Expiration: "2099-12-31T23:59:59+00:00" };
   process.stdout.write(JSON.stringify({ Credentials }));
@@ -871,16 +884,16 @@ process.stdout.write("{}");
       const env = res.data as Envelope;
       assert.equal(env.okCount, 4, JSON.stringify(env.results));
       const events = readFileSync(log, "utf8").split(/\r?\n/).filter(Boolean);
-      assert.equal(events.length, 8, events.join(" | "));
       // In log order: the first start is followed by its own end before any
-      // other assume starts; after that the rest overlap (two starts in a row
-      // is enough to show the batch was not serialized past the warm-up).
+      // other assume starts; after that no waiter gave up, so the rest were in
+      // flight together.
       assert.deepEqual(
         events.slice(0, 2),
         ["start", "end"],
         `the warm-up assume must finish first: ${events.join(" | ")}`,
       );
-      assert.deepEqual(events.slice(2, 4), ["start", "start"], `the rest must fan out after it: ${events.join(" | ")}`);
+      assert.ok(!events.includes("serialized"), `the rest must fan out after it: ${events.join(" | ")}`);
+      assert.equal(events.length, 8, events.join(" | "));
     } finally {
       delete process.env.WARMUP_LOG;
       if (prevPrefix === undefined) delete process.env.AWS_MCP_TEST_AWS_PREFIX_ARGS;
