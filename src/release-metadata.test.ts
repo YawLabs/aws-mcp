@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { describe, it } from "node:test";
@@ -219,6 +220,57 @@ describe("release.sh pre-flight and supply chain", () => {
       assert.match(line, /curl -f/, `download must fail on HTTP errors: ${line.trim()}`);
     }
     assert.doesNotMatch(code, /-token\b/, "a token on the mcp-publisher command line is visible to every process");
-    assert.match(code, /export MCP_GITHUB_TOKEN="\$MCP_REGISTRY_TOKEN"/);
+    assert.match(code, /export MCP_GITHUB_TOKEN="\$MCP_REGISTRY_LOGIN_TOKEN"/);
+  });
+
+  it("the MCP Registry token must be a classic PAT, checked in pre-flight and again at step 7", () => {
+    // v2.7.6: `gh auth token` gave a gho_ token, the registry answered 401
+    // "This type of token is not accepted" -- after npm and the GitHub release.
+    // The interactive device-flow login cannot publish an org namespace (403),
+    // so a classic PAT in MCP_REGISTRY_TOKEN is the one supported route.
+    const preflight = releaseSh.indexOf("if [ -f server.json ]; then\n  resolve_registry_auth\n");
+    assert.ok(preflight >= 0, "pre-flight no longer resolves the registry credential");
+    assert.ok(releaseSh.indexOf("resolve_registry_auth() {") < preflight, "called before it is defined");
+    assert.ok(preflight < releaseSh.indexOf('step 1 "Lint"'), "resolved after step 1");
+    assert.match(code, /if ! registry_token_accepted "\$MCP_REGISTRY_LOGIN_TOKEN"; then/);
+    assert.match(code, /^ {2}\[\[ "\$1" =~ \^ghp_\[A-Za-z0-9\]\+\$ \]\]$/m);
+    // Re-resolved at step 7 (house rule: re-read at each step boundary).
+    const step7 = releaseSh.indexOf('step 7 "Publish to MCP Registry"');
+    assert.ok(releaseSh.indexOf("\n  resolve_registry_auth\n", step7) > step7, "step 7 does not re-resolve");
+    // No gh-token fallback for the registry: it yields a refused credential.
+    assert.doesNotMatch(code, /MCP_REGISTRY_TOKEN:=/);
+    assert.doesNotMatch(code, /^\s*(export\s+)?MCP_REGISTRY_TOKEN=/m);
+    assert.doesNotMatch(code, /MCP_GITHUB_TOKEN="\$MCP_REGISTRY_TOKEN"/);
+    // Every login, first and on retry, runs right after exporting the checked token.
+    const lines = code.split("\n");
+    const logins = lines.flatMap((l, i) => (/"\$MP" login github/.test(l) ? [i] : []));
+    assert.equal(logins.length, 2);
+    for (const i of logins) {
+      assert.match(lines[i - 1] ?? "", /^\s*export MCP_GITHUB_TOKEN="\$MCP_REGISTRY_LOGIN_TOKEN"$/);
+    }
+  });
+
+  it("registry_token_accepted takes only a whole ghp_ token, not a bare prefix or a CR-suffixed one", (t) => {
+    // A `ghp_*` glob passed "ghp_" alone and "ghp_...\r" (a CRLF line in
+    // ~/.bash_profile); both then failed at step 7's login, after npm and the
+    // GitHub release had shipped. Run the real function, extracted from release.sh.
+    const fn = /^registry_token_accepted\(\) \{\n[\s\S]*?\n\}$/m.exec(releaseSh)?.[0];
+    assert.ok(fn, "registry_token_accepted() not found in release.sh");
+    // The token travels in the environment, not argv: Git Bash drops a trailing
+    // CR from a command-line argument, which would hide the very case under test.
+    const run = (token: string) =>
+      spawnSync("bash", ["-c", `${fn}\nregistry_token_accepted "$PROBE_TOKEN"`], {
+        env: { ...process.env, PROBE_TOKEN: token },
+      });
+    const probe = run("ghp_x");
+    if (probe.error) {
+      t.skip("bash is not available");
+      return;
+    }
+    const accepted = (token: string) => run(token).status === 0;
+    assert.equal(accepted("ghp_AbC123xyz"), true);
+    for (const bad of ["", "ghp_", "ghp_AbC123\r", "ghp_AbC 123", "gho_AbC123", "github_pat_AbC123", "xghp_AbC123"]) {
+      assert.equal(accepted(bad), false, JSON.stringify(bad));
+    }
   });
 });
