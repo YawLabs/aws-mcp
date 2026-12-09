@@ -11,6 +11,8 @@ major-version bump. From 1.0 onward the public tool shapes (see the README
 
 ## [Unreleased]
 
+## [2.7.6] — 2026-12-08
+
 ### Fixed
 - **`aws_script` stops issuing `aws.*` calls once it times out.** A script past its `timeoutMs` kept running and kept sending calls (8 more deletes were measured after a 250 ms timeout); every bridge call now rejects once the timeout fires or the run has returned. Calls already in flight still finish, and an in-flight `aws.paginateAll` keeps fetching its pages (documented). `aws.paginateAll` now starts at the caller's `startingToken` instead of page 1; the return value is serialized once (getters and `toJSON` no longer run twice outside the timeout); bridge results are sandbox-realm values, so `instanceof Array` holds; `console.log` capture stops rendering at the 4 KB line cap.
 - **A client cancel now stops the AWS CLI process in `aws_call`, `aws_paginate`, every `aws_resource_*` tool (including the status poll), `aws_logs_tail`, `aws_logs_query`, `aws_metrics_query`, `aws_lambda_invoke` and `aws_login_complete`.** Only some tools forwarded the signal before, so a cancelled `aws_call` could run for its whole `timeoutMs`.
@@ -1262,7 +1264,8 @@ changes vs 0.9.10; the 1.0 designation is the contract, not a rewrite.
   `aws_call`, `aws_session_set`, `aws_session_get`. SSO device-code flow
   via `aws sso login --no-browser`.
 
-[Unreleased]: https://github.com/YawLabs/aws-mcp/compare/v2.7.5...HEAD
+[Unreleased]: https://github.com/YawLabs/aws-mcp/compare/v2.7.6...HEAD
+[2.7.6]: https://github.com/YawLabs/aws-mcp/compare/v2.7.5...v2.7.6
 [2.7.5]: https://github.com/YawLabs/aws-mcp/compare/v2.7.4...v2.7.5
 [2.7.4]: https://github.com/YawLabs/aws-mcp/compare/v2.7.3...v2.7.4
 [2.7.3]: https://github.com/YawLabs/aws-mcp/compare/v2.7.2...v2.7.3
