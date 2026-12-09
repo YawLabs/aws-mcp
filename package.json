@@ -63,7 +63,7 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@types/node": "^26.6.11",
     "@types/turndown": "^5.0.6",
-    "@yawlabs/mcp-compliance": "^0.20.4",
+    "@yawlabs/mcp-compliance": "0.21.5",
     "esbuild": "^0.28.2",
     "node-html-parser": "^9.0.7",
     "turndown": "^7.2.5",
