@@ -223,6 +223,67 @@ describe("release.sh pre-flight and supply chain", () => {
     assert.match(code, /export MCP_GITHUB_TOKEN="\$MCP_REGISTRY_LOGIN_TOKEN"/);
   });
 
+  // 1.8.23 is the version the sibling @yawlabs servers release with; a bump is
+  // deliberate, so it edits this line too.
+  it("pins mcp-publisher 1.8.23 and fails closed on a platform with no release asset", () => {
+    assert.match(code, /^ {2}MCP_PUBLISHER_VERSION="1\.8\.23"$/m);
+    assert.doesNotMatch(releaseSh, /1\.8\.8\b/, "a stale 1.8.8 reference survived the bump");
+    // The six platforms v1.8.23 ships a tarball for, and nothing else.
+    const allowed = /case "\$\{OS\}_\$\{ARCH\}" in\n\s*([^)]+)\) ;;\n\s*\*\) fail "[^"]*set MCP_PUBLISHER/.exec(code);
+    assert.ok(allowed, "no fail-closed platform check before the download");
+    assert.deepEqual(
+      allowed[1].split("|").map((p) => p.trim()),
+      ["darwin_amd64", "darwin_arm64", "linux_amd64", "linux_arm64", "windows_amd64", "windows_arm64"],
+    );
+    // MCP_PUBLISHER is the only way past it, and is checked before it.
+    const platformCheck = "      darwin_amd64 | darwin_arm64 |";
+    assert.ok(before('fail "MCP_PUBLISHER=$MP is not an executable file"', platformCheck));
+    assert.ok(before(platformCheck, 'curl -fsSL -o "$TMP/mp.tar.gz"'));
+  });
+
+  it("a cached mcp-publisher is reused only with a sidecar matching its hash, at an os/arch path", () => {
+    // The cache used to be trusted on its path alone, and the path named no
+    // arch, so an amd64 build cached on an ARM64 host stayed in use.
+    assert.match(code, /MP="\$HOME\/\.local\/bin\/mcp-publisher-v\$\{MCP_PUBLISHER_VERSION\}-\$\{OS\}_\$\{ARCH\}"/);
+    assert.match(code, /MP_SIDECAR="\$\{MP\}\.sha256"/);
+    assert.match(code, /\[ -n "\$\(sed -n 's\/\^tarball=\/\/p' "\$MP_SIDECAR"\)" \]/);
+    assert.match(code, /\[ "\$\(sed -n 's\/\^binary=\/\/p' "\$MP_SIDECAR"\)" = "\$\(mp_sha256 "\$MP"\)" \]/);
+    assert.match(code, /printf 'tarball=%s\\nbinary=%s\\n' "\$MP_WANT" "\$\(mp_sha256 "\$MP"\)" > "\$MP_SIDECAR"/);
+    // Written only after the tarball hash check passed.
+    assert.ok(before('if [ "$MP_GOT" != "$MP_WANT" ]; then', '> "$MP_SIDECAR"'), "sidecar written before the check");
+    // Windows arch comes from the environment: x64 Git Bash on ARM64 says x86_64.
+    assert.doesNotMatch(code, /ARCH=\$\(uname -m/);
+    assert.match(code, /ARCH=\$\(mcp_publisher_arch "\$OS" "\$\(uname -m\)" "\$\{PROCESSOR_ARCHITEW6432:-\}"/);
+  });
+
+  it("mcp_publisher_arch finds ARM64 Windows even under x64 emulation", (t) => {
+    const fn = /^mcp_publisher_arch\(\) \{\n[\s\S]*?\n\}$/m.exec(releaseSh)?.[0];
+    assert.ok(fn, "mcp_publisher_arch() not found in release.sh");
+    const arch = (...args: string[]) =>
+      spawnSync("bash", ["-c", `${fn}\nmcp_publisher_arch "$@"`, "probe", ...args], { encoding: "utf-8" });
+    const probe = arch("linux", "x86_64", "", "", "");
+    if (probe.error) {
+      t.skip("bash is not available");
+      return;
+    }
+    const cases: Array<[string, string[]]> = [
+      // x64 Git Bash on an ARM64 machine: only PROCESSOR_IDENTIFIER tells.
+      ["arm64", ["windows", "x86_64", "", "AMD64", "ARMv8 (64-bit) Family 8 Model 1, Qualcomm Technologies Inc"]],
+      ["arm64", ["windows", "x86_64", "", "ARM64", "ARMv8 (64-bit)"]],
+      ["arm64", ["windows", "i686", "ARM64", "x86", "ARMv8 (64-bit)"]],
+      ["amd64", ["windows", "x86_64", "", "AMD64", "Intel64 Family 6 Model 154 Stepping 3, GenuineIntel"]],
+      ["arm64", ["linux", "aarch64", "", "", ""]],
+      ["amd64", ["linux", "x86_64", "", "", ""]],
+      ["arm64", ["darwin", "arm64", "", "", ""]],
+      ["amd64", ["darwin", "x86_64", "", "", ""]],
+      // An ARM PROCESSOR_IDENTIFIER leaking into a non-Windows env changes nothing.
+      ["amd64", ["linux", "x86_64", "", "", "ARMv8 (64-bit)"]],
+    ];
+    for (const [want, args] of cases) {
+      assert.equal(arch(...args).stdout.trim(), want, JSON.stringify(args));
+    }
+  });
+
   it("the MCP Registry token must be a classic PAT, checked in pre-flight and again at step 7", () => {
     // v2.7.6: `gh auth token` gave a gho_ token, the registry answered 401
     // "This type of token is not accepted" -- after npm and the GitHub release.
