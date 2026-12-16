@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { after, describe, it } from "node:test";
@@ -37,6 +37,21 @@ function fixture(files: { compliance?: string; readme?: string; claudeMd?: strin
 /** Offline on purpose: these cases are about drift, not the registry. */
 function runChecker(root: string): { code: number | null; out: string } {
   const r = spawnSync(process.execPath, [CHECKER, "--offline", "--root", root], {
+    encoding: "utf8",
+    timeout: 60_000,
+  });
+  return { code: r.status, out: `${r.stdout ?? ""}${r.stderr ?? ""}` };
+}
+
+/** A --import preload URL that replaces globalThis.fetch in the child. */
+const stub = (body: string) => "data:text/javascript," + encodeURIComponent(body);
+
+/**
+ * Online on purpose: the staleness half. fetch is replaced by the data-URL
+ * preload above, so the registry is never contacted.
+ */
+function runCheckerOnline(root: string, fetchBody: string): { code: number | null; out: string } {
+  const r = spawnSync(process.execPath, ["--import", stub(fetchBody), CHECKER, "--root", root], {
     encoding: "utf8",
     timeout: 60_000,
   });
@@ -101,5 +116,98 @@ describe("check-yaw-mcp-floor catches drift", () => {
     });
     const r = runChecker(root);
     assert.equal(r.code, 0, r.out);
+  });
+
+  it("flags an unreadable package.json", () => {
+    const root = fixture({});
+    writeFileSync(join(root, "package.json"), "{not json");
+    const r = runChecker(root);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /DRIFT: could not read package\.json/);
+  });
+
+  it("flags a missing package.json", () => {
+    const root = fixture({});
+    rmSync(join(root, "package.json"));
+    const r = runChecker(root);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /DRIFT: could not read package\.json/);
+  });
+
+  it("flags a v-prefixed stale claim, and passes a v-prefixed current one", () => {
+    // 0.0.1 can never be the floor, so this stays a stale claim through any bump.
+    const stale = runChecker(
+      fixture({ compliance: YAW_MCP_COMPLIANCE_RANGE, readme: "Tested with Yaw MCP v0.0.1 or later.\n" }),
+    );
+    assert.equal(stale.code, 1, stale.out);
+    assert.match(stale.out, /says 0\.0\.1/);
+    const current = runChecker(
+      fixture({ compliance: YAW_MCP_COMPLIANCE_RANGE, readme: `Tested with Yaw MCP v${YAW_MCP_MIN} or newer.\n` }),
+    );
+    assert.equal(current.code, 0, current.out);
+  });
+
+  it("reports both drift kinds when package.json and the README disagree with the floor", () => {
+    const root = fixture({ compliance: "^0.19.0", readme: "Tested with Yaw MCP 0.0.1 or newer.\n" });
+    const r = runChecker(root);
+    assert.equal(r.code, 1, r.out);
+    assert.match(r.out, /DRIFT: package\.json pins/);
+    assert.match(r.out, /DRIFT: 1 Yaw MCP floor claim/);
+  });
+});
+
+describe("check-yaw-mcp-floor runs from a junctioned or symlinked checkout", () => {
+  // Node realpaths the main module's URL but not process.argv[1], so the old
+  // resolve()-only main-module test was false from a junctioned or symlinked
+  // checkout: main() never ran and the script exited 0 with no output -- a
+  // silent pass of release.sh's gate.
+  it("still reports drift when invoked through a junction / symlink", () => {
+    const linkParent = mkdtempSync(join(tmpdir(), "aws-mcp-yaw-floor-link-"));
+    dirs.push(linkParent);
+    const link = join(linkParent, "scripts");
+    symlinkSync(join(repoRoot, "scripts"), link, process.platform === "win32" ? "junction" : "dir");
+    const root = fixture({ readme: "Tested with Yaw MCP 0.0.1 or newer.\n" });
+    const r = spawnSync(process.execPath, [join(link, "check-yaw-mcp-floor.mjs"), "--offline", "--root", root], {
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    const out = `${r.stdout ?? ""}${r.stderr ?? ""}`;
+    assert.equal(r.status, 1, out);
+    assert.match(out, /says 0\.0\.1/);
+  });
+});
+
+describe("check-yaw-mcp-floor staleness check (online, stubbed fetch)", () => {
+  // The registry is replaced by a data-URL --import preload, so no network.
+  const current = () =>
+    fixture({ compliance: YAW_MCP_COMPLIANCE_RANGE, readme: `Tested with Yaw MCP ${YAW_MCP_MIN} or newer.\n` });
+  const registry = (version: string, compliance: string) =>
+    `globalThis.fetch = async () => ({ ok: true, json: async () => ({ version: "${version}", dependencies: { "@yawlabs/mcp-compliance": "${compliance}" } }) });`;
+
+  it("warns when the latest release is ahead of the floor", () => {
+    const r = runCheckerOnline(current(), registry("99.0.0", YAW_MCP_COMPLIANCE_RANGE));
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /WARNING: @yawlabs\/mcp 99\.0\.0 is the latest/);
+  });
+
+  it("warns when the floor's mcp-compliance range has moved", () => {
+    const r = runCheckerOnline(current(), registry(YAW_MCP_MIN, "9.9.9"));
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /WARNING: @yawlabs\/mcp 1\.2\.10 is the latest \(mcp-compliance 9\.9\.9\)/);
+  });
+
+  it("reports current when the floor matches the latest release", () => {
+    const r = runCheckerOnline(current(), registry(YAW_MCP_MIN, YAW_MCP_COMPLIANCE_RANGE));
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /current: matches the latest @yawlabs\/mcp release/);
+  });
+
+  it("never fails when the registry cannot be reached", () => {
+    const r = runCheckerOnline(
+      current(),
+      `globalThis.fetch = async () => { throw new Error("simulated network down"); };`,
+    );
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /staleness not checked: simulated network down/);
   });
 });

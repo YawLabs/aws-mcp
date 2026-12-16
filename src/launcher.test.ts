@@ -76,11 +76,11 @@ describe("launcher runtimePlan()", () => {
     // asking what it was already running on. `auto` and `oam` both have to take
     // the shortcut -- `oam` demands oam, and the host already is one.
     //
-    // 0.23.1 pins the floor as inclusive (it IS the supported release), and
-    // 0.100.0 pins a numeric compare: it sorts BEFORE 0.23.1 as a string, so a
+    // 0.25.0 pins the floor as inclusive (it IS the supported release), and
+    // 0.100.0 pins a numeric compare: it sorts BEFORE 0.25.0 as a string, so a
     // compare over the raw text would treat a newer oam as too old.
     for (const mode of ["auto", "oam"]) {
-      for (const hostOam of ["0.23.1", "0.23.2", "0.24.0", "0.100.0", "1.0.0", "0.23.1-dev"]) {
+      for (const hostOam of ["0.25.0", "0.25.1", "0.26.0", "0.100.0", "1.0.0", "0.25.0-dev"]) {
         assert.equal(runtimePlan({ mode, hostOam }), "in-process", `mode=${mode} hostOam=${hostOam}`);
       }
     }
@@ -92,13 +92,19 @@ describe("launcher runtimePlan()", () => {
     // anything older than the latest release is not what the server is
     // verified on.
     for (const mode of ["auto", "oam"]) {
-      // 0.23.0 is the previous release and the just-below case: the case that
+      // 0.24.x is below the floor, 0.24.1 pins the patch-position compare;
+      // 0.24.0 is the previous release and the just-below case: the case that
       // matters on each bump, because the previous release stops being served
-      // the moment the floor moves past it. 0.23.0-dev, 0.22.0, the 0.21.x and
-      // 0.20.x lines, and the 0.19.x and 0.18.x lines sit below it too.
+      // the moment the floor moves past it. 0.24.0-dev, 0.23.1, 0.23.0, 0.22.0,
+      // the 0.21.x and 0.20.x lines, and the 0.19.x and 0.18.x lines sit below
+      // it too.
       for (const hostOam of [
+        "0.24.1",
+        "0.24.1-dev",
+        "0.24.0",
+        "0.24.0-dev",
+        "0.23.1",
         "0.23.0",
-        "0.23.0-dev",
         "0.22.0",
         "0.21.2",
         "0.21.1",
@@ -143,7 +149,7 @@ describe("launcher runtimePlan()", () => {
       "0.20.2",
       "0.21.1",
       "0.22.0",
-      "0.23.1",
+      "0.25.0",
       "1.0.0",
       "dev",
     ]) {
@@ -157,25 +163,25 @@ describe("launcher pickNewest()", () => {
   const at = (path: string, version: number[] | null): Candidate => ({ path, version });
 
   it("pins the floor to the latest oam release", () => {
-    assert.deepEqual(floor, [0, 23, 1]);
+    assert.deepEqual(floor, [0, 25, 0]);
   });
 
   it("takes the newest usable oam, not the first one found", () => {
     // The bug: discovery stopped at the first binary that existed, so an older
     // copy in an earlier location (the installed dir is searched before PATH)
     // hid a newer one later.
-    const chosen = pickNewest([at("installed", [0, 23, 1]), at("path-a", [0, 24, 0]), at("path-b", [0, 23, 9])]);
+    const chosen = pickNewest([at("installed", [0, 25, 0]), at("path-a", [0, 26, 0]), at("path-b", [0, 25, 9])]);
     assert.equal(chosen?.path, "path-a");
   });
 
   it("compares numerically and keeps search order on a tie", () => {
-    assert.equal(pickNewest([at("a", [0, 23, 1]), at("b", [0, 100, 0])])?.path, "b");
-    assert.equal(pickNewest([at("first", [0, 23, 1]), at("second", [0, 23, 1])])?.path, "first");
+    assert.equal(pickNewest([at("a", [0, 25, 0]), at("b", [0, 100, 0])])?.path, "b");
+    assert.equal(pickNewest([at("first", [0, 25, 0]), at("second", [0, 25, 0])])?.path, "first");
   });
 
   it("skips binaries below the floor or with no readable version", () => {
-    assert.equal(pickNewest([at("old", [0, 9, 0]), at("broken", null), at("good", [0, 23, 1])])?.path, "good");
-    assert.equal(pickNewest([at("old", [0, 23, 0]), at("broken", null)]), null);
+    assert.equal(pickNewest([at("old", [0, 9, 0]), at("broken", null), at("good", [0, 25, 0])])?.path, "good");
+    assert.equal(pickNewest([at("old", [0, 24, 0]), at("broken", null)]), null);
     assert.equal(pickNewest([at("old", [0, 22, 0]), at("broken", null)]), null);
     assert.equal(pickNewest([at("old", [0, 21, 2]), at("broken", null)]), null);
     assert.equal(pickNewest([at("old", [0, 21, 1]), at("broken", null)]), null);
@@ -204,7 +210,7 @@ describe("launcher remedyFor()", () => {
 
   it("sends an outdated oam to self-update, with the ssh-keygen note, not to the website", () => {
     const r = remedyFor({ ...base, passedOver: [[0, 23, 0]] });
-    assert.match(r, /Run `oam self-update` to get oam 0\.23\.1 or newer/);
+    assert.match(r, /Run `oam self-update` to get oam 0\.25\.0 or newer/);
     assert.match(r, /ssh-keygen 8\.1 or later/);
     assert.doesNotMatch(r, /oamjs\.org/);
     assert.match(r, /AWS_MCP_RUNTIME=node/);
@@ -404,14 +410,14 @@ describe("launcher on an oam host", () => {
   it("serves in-process instead of spawning a nested oam", { timeout }, async () => {
     const envs: Record<string, string>[] = [{}, { AWS_MCP_RUNTIME: "oam" }];
     for (const extraEnv of envs) {
-      const run = await runLauncher("0.23.1", extraEnv);
+      const run = await runLauncher("0.25.0", extraEnv);
       assert.equal(servedInProcess(run), true, `${JSON.stringify(extraEnv)} -> ${JSON.stringify(run)}`);
       assert.match(run.stderr, /LAUNCHER_ARGV1=.*dist[\\/]index\.js/);
     }
   });
 
   it("still discovers when the host oam is below the floor", { timeout }, async () => {
-    const run = await runLauncher("0.23.0");
+    const run = await runLauncher("0.24.0");
     assert.equal(servedInProcess(run), false, `a below-floor host must not shortcut, got ${JSON.stringify(run)}`);
     assert.notEqual(run.code, 0);
     // A spawned child failing, not the launcher diagnosing: every launcher
@@ -453,7 +459,7 @@ describe("launcher with no usable oam", () => {
     assert.equal(run.stdout.trim(), PACKAGE_VERSION, "the Node child must still serve");
     assert.match(
       run.stderr,
-      /this process is oam 0\.9\.0, older than 0\.23\.1, and no newer oam was found; running on .*node/,
+      /this process is oam 0\.9\.0, older than 0\.25\.0, and no newer oam was found; running on .*node/,
     );
     // Served by the child, not in the launcher process: argv[1] was never
     // pointed at dist/index.js.
@@ -474,7 +480,7 @@ describe("launcher with no usable oam", () => {
     // in anyway ("aws-mcp: , and no Node was found...") and followed by
     // self-update advice that cannot help a host already at the floor.
     const noNode = mkdtempSync(join(tmpdir(), "aws-mcp-launcher-nopath-"));
-    const run = await runLauncher("0.23.1", { ...isolated(), PATH: noNode, AWS_MCP_RUNTIME: "node" });
+    const run = await runLauncher("0.25.0", { ...isolated(), PATH: noNode, AWS_MCP_RUNTIME: "node" });
     assert.equal(run.code, 1, JSON.stringify(run));
     assert.equal(run.stdout.trim(), "", "nothing may be served");
     assert.match(run.stderr, /^aws-mcp: AWS_MCP_RUNTIME=node was requested, but no Node was found on PATH/m);
@@ -486,7 +492,7 @@ describe("launcher with no usable oam", () => {
     // At the floor, so this is the supported-host branch: a handoff with no
     // below-floor reason. (It used 0.15.2, which each floor bump since has made a
     // below-floor host, so the branch the name promises went untested.)
-    const run = await runLauncher("0.23.1", isolated({ AWS_MCP_RUNTIME: "node" }));
+    const run = await runLauncher("0.25.0", isolated({ AWS_MCP_RUNTIME: "node" }));
     assert.equal(run.code, 0, JSON.stringify(run));
     assert.equal(run.stdout.trim(), PACKAGE_VERSION);
     assert.match(run.stderr, /LAUNCHER_ARGV1=.*aws-mcp\.mjs/);
@@ -518,7 +524,7 @@ describe("launcher with no usable oam", () => {
     assert.match(run.stderr, /failed to launch oam at .*using Node instead/);
     // The handoff reason names the failed launch; "no newer oam was found" is
     // false here -- one was found, it just would not start.
-    assert.match(run.stderr, /older than 0\.23\.1, and the newer oam at .* could not be launched; running on /);
+    assert.match(run.stderr, /older than 0\.25\.0, and the newer oam at .* could not be launched; running on /);
     assert.doesNotMatch(run.stderr, /no newer oam was found/);
   });
 });

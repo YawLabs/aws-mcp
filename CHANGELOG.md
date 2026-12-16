@@ -11,6 +11,10 @@ major-version bump. From 1.0 onward the public tool shapes (see the README
 
 ## [Unreleased]
 
+### Changed
+- **The oam floor moves from 0.23.1 to 0.25.0.** 0.25.0 is a package-manager release: every changed hunk in its CLI is in the `oam add` / `install` / `update` / `remove` commands, the lockfile writer, the registry client and the `.npmrc` handling; `oam run`, `oam compile`, `oam check`, the node-flag tables and `oam self-update` are unchanged. Verified on the installed oam 0.25.0 (aarch64-pc-windows-msvc, `oam --version` -> "oam 0.25.0") hosted as `oam run dist/index.js`: a full MCP handshake listing all 30 tools, `aws_list_profiles` served, the `aws_script` sandbox divergence re-measured (`eval('1+1')` returns 2, `Function('return 7')()` returns 7, and `Function('return this')()` yields a global with no `process` or `require`), and `oam run` / `oam check` still write nothing into the working directory. The vendored oam trust root is byte-identical to oam v0.25.0's, and v0.25.0 publishes the same five platform assets (still no linux-arm64). Launcher, README, `src/tools/script.ts` sandbox note, `scripts/build-binary-oam.mjs`'s asset note and the launcher/oam-floor test fixtures moved to the new floor.
+- **The Yaw MCP floor moves from 1.2.7 to 1.2.10** ("Tested with Yaw MCP 1.2.10 or newer"). 1.2.10 still pins `@yawlabs/mcp-compliance` `0.21.5` exactly, so the devDependency is unchanged. 1.2.8's readOnly/confirmDestructive policies read tool annotations from `tools/list`: all 30 tools here carry `readOnlyHint` and all 8 mutating tools (`aws_call`, `aws_assume_role`, `aws_resource_update`, `aws_resource_delete`, `aws_multi_region`, `aws_multi_account`, `aws_lambda_invoke`, `aws_script`) carry `destructiveHint: true`, so no server-side change was needed. `mcp-compliance` 0.21.5 grades the published launcher A (99%, 44/45, required 10/10) on both the Node and oam legs; the one failed check is the optional `security-tool-cross-reference` -- every tool's description names the sibling tools it works with, which pre-dates this floor move and was not changed here.
+
 ## [2.7.6] — 2026-12-08
 
 ### Fixed
