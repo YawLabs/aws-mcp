@@ -11,6 +11,8 @@ major-version bump. From 1.0 onward the public tool shapes (see the README
 
 ## [Unreleased]
 
+## [2.7.8] — 2026-12-20
+
 ### Changed
 - **The oam floor moves from 0.25.0 to 0.27.0.** 0.27.0 moves the hostable node-flag tables (`--enable-source-maps` / `--no-enable-source-maps`, `--process-timeout`), makes `process.execArgv` list flags in argv order, honors `child.unref()`/`ref()`, starts a POSIX `detached: true` child in a new session (`setsid`) so `process.kill(-pid)` reaches its group, honors `windowsVerbatimArguments` on non-shell Windows spawns, gates unreadable trust files as `OAM-PKG0007`, and caps the V8 bytecode cache at `OAM_CODE_CACHE_MAX_BYTES` (512 MiB). None of it changes what this server calls: `oam run`, `oam compile` and `oam check` are unchanged in behavior, and no code here uses `oam install`/`add`/`update` or depends on the old `detached`/verbatim shape. Verified on the installed oam 0.27.0 (aarch64-pc-windows-msvc, `oam --version` -> "oam 0.27.0") hosted as `oam run dist/index.js`: a full MCP handshake listing all 30 tools, `aws_list_profiles` served, the `aws_script` sandbox divergence re-measured (`eval('1+1')` returns 2, `Function('return 7')()` returns 7, Node still throws `EvalError` for both), and `oam run` / `oam check` still write nothing into the working directory. The vendored oam trust root is byte-identical to oam v0.27.0's, and v0.27.0 publishes the same five platform assets (still no linux-arm64). Launcher, README, `src/tools/script.ts` sandbox note, `scripts/build-binary-oam.mjs`'s asset note and the launcher/oam-floor test fixtures moved to the new floor.
 - **The Yaw MCP floor moves from 1.2.10 to 1.2.11** ("Tested with Yaw MCP 1.2.11 or newer"). 1.2.11 still pins `@yawlabs/mcp-compliance` `0.21.5` exactly, so the devDependency and `YAW_MCP_COMPLIANCE_RANGE` are unchanged. 1.2.11's changes are to the gateway's own oam launch surface (the oam floor moved to 0.27.0 there, `--pending-deprecation` and `--process-timeout` added to the hostable node flags, `--enable-source-maps` reclassified, and the Windows `npx` rewrite gated on the host oam version): nothing in the server-repo contract changes, and no server-side change was needed. 1.2.8-1.2.10's tool-policy tiers (readOnly / confirmDestructive) still read `tools/list` annotations: all 30 tools here carry `readOnlyHint` and the mutating tools carry `destructiveHint: true` as recorded at 1.2.10.
@@ -1275,7 +1277,8 @@ changes vs 0.9.10; the 1.0 designation is the contract, not a rewrite.
   `aws_call`, `aws_session_set`, `aws_session_get`. SSO device-code flow
   via `aws sso login --no-browser`.
 
-[Unreleased]: https://github.com/YawLabs/aws-mcp/compare/v2.7.7...HEAD
+[Unreleased]: https://github.com/YawLabs/aws-mcp/compare/v2.7.8...HEAD
+[2.7.8]: https://github.com/YawLabs/aws-mcp/compare/v2.7.7...v2.7.8
 [2.7.7]: https://github.com/YawLabs/aws-mcp/compare/v2.7.6...v2.7.7
 [2.7.6]: https://github.com/YawLabs/aws-mcp/compare/v2.7.5...v2.7.6
 [2.7.5]: https://github.com/YawLabs/aws-mcp/compare/v2.7.4...v2.7.5
