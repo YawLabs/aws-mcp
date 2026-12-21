@@ -147,8 +147,8 @@ const OAM_ASSETS = {
   "darwin-x64": "oam-x86_64-apple-darwin",
   "linux-x64": "oam-x86_64-unknown-linux-gnu",
   // No linux-arm64: oam publishes no aarch64-unknown-linux-gnu asset (checked
-  // against the v0.22.0 and v0.23.1 release asset lists, 2026-12-08, and again
-  // against v0.25.0's, 2026-12-16).
+  // against the v0.22.0 and v0.23.1 release asset lists, 2026-12-08, again
+  // against v0.25.0's, 2026-12-16, and again against v0.27.0's, 2026-12-20).
 };
 
 /** The launcher's floor, `const OAM_MIN = [x, y, z]` in the bin, as a tag. */

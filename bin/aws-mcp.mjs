@@ -71,9 +71,9 @@
  * AWS_* settings) and break.
  *
  * MINIMUM OAM VERSION
- * The floor, bumped to each new oam release. Currently 0.25.0, verified on it:
+ * The floor, bumped to each new oam release. Currently 0.27.0, verified on it:
  * full MCP handshake listing all 30 tools, a local tool call and the aws_script
- * sandbox check (2026-12-16, oam 0.25.0 aarch64-pc-windows-msvc, the installed
+ * sandbox check (2026-12-20, oam 0.27.0 aarch64-pc-windows-msvc, the installed
  * ~/.oam/bin/oam.exe, run as OAM_BIN). It is a FLOOR, not a pin: the
  * launcher runs the newest oam it finds at or above it, and falls back to Node
  * rather than serving on an older one -- which is the point, because an older oam
@@ -106,7 +106,7 @@ import { fileURLToPath } from "node:url";
  * The oam release this server is verified on; the launcher never serves below
  * it. See MINIMUM OAM VERSION above.
  */
-const OAM_MIN = [0, 25, 0];
+const OAM_MIN = [0, 27, 0];
 
 /**
  * Bound on each `oam --version` probe. A healthy oam answers in milliseconds;
