@@ -11,6 +11,8 @@ major-version bump. From 1.0 onward the public tool shapes (see the README
 
 ## [Unreleased]
 
+## [2.7.9] — 2026-12-21
+
 ### Changed
 - **The oam floor moves from 0.27.0 to 0.28.0.** 0.28.0 is a runtime/package-manager release: `process.execArgv` includes the eval flag and its source token and `process._eval` is defined like Node's (also for workers), `Hash#update` on a detached or out-of-bounds view hashes nothing as Node does, `child_process` reads `options.windowsVerbatimArguments` once per call, a file created or truncated through `fs.open`/`fs.openSync` drops the resolver's layout memos, the bytecode-cache sweep keeps the newest blob even when it exceeds the cap, the HTTP pool's idle reaper checks live origins in O(1), `oam update` skips a missing optional peer without a registry request, `oam install` skips and prunes `extraneous: true` lockfile entries, and a missing `OAM_TRUST_FILE` is reported as `OAM-PKG0007` instead of silent. The hostable node-flag tables (`NODE_STYLE_FLAGS`, `SPACED_VALUE_FLAGS`, `NODE_FLAGS_HELP`) are byte-identical to 0.27.0's, and none of it changes what this server calls: `oam run`, `oam compile` and `oam check` behave as before, no code here uses `oam install`/`add`/`update`, and no code change was needed. Verified on the installed oam 0.28.0 (aarch64-pc-windows-msvc, `oam --version` -> "oam 0.28.0") hosted as `oam run dist/index.js`: a full MCP handshake listing all 30 tools, `aws_list_profiles` served, the `aws_script` sandbox divergence re-measured (`eval('1+1')` returns 2, `Function('return 7')()` returns 7 under oam), `oam check` clean, and `oam run` writes nothing into the working directory. The vendored oam trust root is byte-identical to oam v0.28.0's, and v0.28.0 publishes the same five platform assets (still no linux-arm64). Launcher, README, `src/tools/script.ts` sandbox note, `scripts/build-binary-oam.mjs`'s asset note and the launcher/oam-floor test fixtures moved to the new floor.
 - **The Yaw MCP floor moves from 1.2.11 to 1.2.12** ("Tested with Yaw MCP 1.2.12 or newer"). 1.2.12 still pins `@yawlabs/mcp-compliance` `0.21.5` exactly, so the devDependency and `YAW_MCP_COMPLIANCE_RANGE` are unchanged. 1.2.12 is the yaw-mcp `logs --follow` rotation-gap fix plus yaw-mcp's own oam floor move to 0.28.0: nothing in the server-repo contract changes, and no server-side change was needed.
@@ -1282,7 +1284,8 @@ changes vs 0.9.10; the 1.0 designation is the contract, not a rewrite.
   `aws_call`, `aws_session_set`, `aws_session_get`. SSO device-code flow
   via `aws sso login --no-browser`.
 
-[Unreleased]: https://github.com/YawLabs/aws-mcp/compare/v2.7.8...HEAD
+[Unreleased]: https://github.com/YawLabs/aws-mcp/compare/v2.7.9...HEAD
+[2.7.9]: https://github.com/YawLabs/aws-mcp/compare/v2.7.8...v2.7.9
 [2.7.8]: https://github.com/YawLabs/aws-mcp/compare/v2.7.7...v2.7.8
 [2.7.7]: https://github.com/YawLabs/aws-mcp/compare/v2.7.6...v2.7.7
 [2.7.6]: https://github.com/YawLabs/aws-mcp/compare/v2.7.5...v2.7.6
