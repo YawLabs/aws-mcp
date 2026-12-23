@@ -192,7 +192,7 @@ describe("check-compliance grades the oam the launcher would choose", () => {
         chooseLegOam: Choose;
       }
     ).chooseLegOam;
-  const floor = [0, 28, 0];
+  const floor = [0, 29, 0];
   // POSIX-shaped paths, joined with the host's separator, so the case runs the
   // same on every platform: only `exists` and `probe` decide what is "there".
   const home = join(tmpdir(), "home");
@@ -210,24 +210,24 @@ describe("check-compliance grades the oam the launcher would choose", () => {
 
   it("finds an oam that is installed but not on PATH", async () => {
     const choose = await load();
-    assert.equal(choose(world({ [installed]: [0, 28, 0] }))?.path, installed);
+    assert.equal(choose(world({ [installed]: [0, 29, 0] }))?.path, installed);
   });
 
   it("treats a below-floor oam as no oam (a skip), not as one to grade", async () => {
     const choose = await load();
-    assert.equal(choose(world({ [onPath]: [0, 27, 0] })), null);
+    assert.equal(choose(world({ [onPath]: [0, 28, 0] })), null);
   });
 
   it("takes the newest usable oam across locations, and a usable OAM_BIN as given", async () => {
     const choose = await load();
-    const both = world({ [installed]: [0, 28, 0], [onPath]: [0, 29, 0] });
-    assert.deepEqual(choose(both), { path: onPath, version: [0, 29, 0] });
+    const both = world({ [installed]: [0, 29, 0], [onPath]: [0, 30, 0] });
+    assert.deepEqual(choose(both), { path: onPath, version: [0, 30, 0] });
     const pinned = join(tmpdir(), "pinned", "oam");
     const withBin = {
       ...both,
       env: { ...env, OAM_BIN: pinned },
       exists: (p: string) => p === pinned || both.exists(p),
-      probe: (p: string) => (p === pinned ? [0, 28, 0] : both.probe(p)),
+      probe: (p: string) => (p === pinned ? [0, 29, 0] : both.probe(p)),
     };
     assert.equal(choose(withBin)?.path, pinned, "a usable OAM_BIN wins even over a newer discovered oam");
   });
