@@ -11,6 +11,8 @@ major-version bump. From 1.0 onward the public tool shapes (see the README
 
 ## [Unreleased]
 
+## [2.7.10] — 2026-12-23
+
 ### Changed
 - **The oam floor is now 0.29.0** (`OAM_MIN` in `bin/aws-mcp.mjs`), the latest
   oam release. 0.29.0 changes no runtime behavior: the v0.28.0..v0.29.0 diff is
@@ -1307,7 +1309,8 @@ changes vs 0.9.10; the 1.0 designation is the contract, not a rewrite.
   `aws_call`, `aws_session_set`, `aws_session_get`. SSO device-code flow
   via `aws sso login --no-browser`.
 
-[Unreleased]: https://github.com/YawLabs/aws-mcp/compare/v2.7.9...HEAD
+[Unreleased]: https://github.com/YawLabs/aws-mcp/compare/v2.7.10...HEAD
+[2.7.10]: https://github.com/YawLabs/aws-mcp/compare/v2.7.9...v2.7.10
 [2.7.9]: https://github.com/YawLabs/aws-mcp/compare/v2.7.8...v2.7.9
 [2.7.8]: https://github.com/YawLabs/aws-mcp/compare/v2.7.7...v2.7.8
 [2.7.7]: https://github.com/YawLabs/aws-mcp/compare/v2.7.6...v2.7.7
